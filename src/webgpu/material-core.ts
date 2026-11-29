@@ -143,20 +143,32 @@ export function createMmdTslToonMaterial(options: MmdTslMaterialCoreOptions = {}
     // Style relighting also needs the UV1 pigment; swapping diffuse never replaces it.
     material.userData.mmdTslDiffuse = { sampler: diffuseSampler, factor: nodes.texturedDiffuse };
   }
-  type ScalarNode = { mul(node: THREE.Node): ScalarNode };
-  let opacity: ScalarNode | undefined;
-  if (diffuseTexel) {
-    opacity = (TSL.materialOpacity as unknown as ScalarNode).mul(diffuseTexel.a);
+  const applyTextureAlpha = (opacity: THREE.Node<"float">) => {
+    const baseAlpha = diffuseTexel ? opacity.mul(diffuseTexel.a) : opacity;
+    return nodes.sphereAlpha ? baseAlpha.mul(nodes.sphereAlpha) : baseAlpha;
+  };
+  if (diffuseTexel || nodes.sphereAlpha) {
+    material.opacityNode = applyTextureAlpha(TSL.materialOpacity as unknown as THREE.Node<"float">);
   }
-  if (nodes.sphereAlpha) {
-    opacity = (opacity ?? (TSL.materialOpacity as unknown as ScalarNode)).mul(nodes.sphereAlpha);
-  }
-  if (opacity) {
-    material.opacityNode = opacity as unknown as THREE.Node;
+  if (hasSubTexture) {
+    // The shadow override owns its own materialOpacity. Read the source draw's
+    // evaluated opacity/cutoff, including wardrobe edits, with the same samplers.
+    const opacity = TSL.reference("opacity", "float", material);
+    const cutoff = TSL.reference("alphaTest", "float", material);
+    const colorWrite = TSL.reference("colorWrite", "bool", material);
+    const visible = TSL.reference("visible", "bool", material);
+    const shadowOpacity = opacity.equal(0).and(colorWrite.not()).select(1, opacity);
+    const alphaMapCoverage = TSL.Fn(() => material.alphaMap
+      // NodeMaterial's materialOpacity converts its alphaMap texel to float (R).
+      ? (TSL.reference("alphaMap", "texture", material) as unknown as THREE.Node<"vec4">).r
+      : TSL.float(1))();
+    material.maskShadowNode = visible.and(applyTextureAlpha(shadowOpacity.mul(alphaMapCoverage)).greaterThan(cutoff));
   }
   material.positionNode = TSL.positionLocal;
-  material.castShadowNode = TSL.vec4(1, 1, 1, 1);
-  material.castShadowPositionNode = TSL.positionLocal;
+  if (!hasSubTexture) {
+    material.castShadowNode = TSL.vec4(1, 1, 1, 1);
+    material.castShadowPositionNode = TSL.positionLocal;
+  }
   return material;
 }
 

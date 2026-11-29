@@ -8,9 +8,11 @@ import {
   type MmdTslMaterialCoreOptions
 } from "./material-core.js";
 import { enableMmdTslSdefShadows, prepareMmdTslSdefGeometry, setupMmdTslSdefPosition } from "./sdef-skinning.js";
+import { enableMmdTslSubTextureShadows } from "./subtexture-shadow.js";
 
 type MmdSourceMaterial = THREE.Material & {
   map?: THREE.Texture | null;
+  alphaMap?: THREE.Texture | null;
   gradientMap?: THREE.Texture | null;
 };
 
@@ -115,6 +117,10 @@ export function createMmdTslMaterialFromSource(
   material.userData.mmdTslSourceToonTexture = textures.toonMap;
   material.userData.mmdTslSourceSphereTexture = textures.sphereMap;
   material.side = sourceMaterial.side;
+  if (material.maskShadowNode) {
+    material.alphaMap = (sourceMaterial as MmdSourceMaterial).alphaMap ?? null;
+    material.shadowSide = sourceMaterial.shadowSide;
+  }
   // MMD renders no-cull materials in one draw. Keep that contract if a material
   // morph later changes an initially opaque material into a transparent one.
   material.forceSinglePass = metadata.flags?.doubleSided === true && sourceMaterial.side === THREE.DoubleSide;
@@ -126,10 +132,14 @@ export function createMmdTslMaterialFromSource(
     material.userData.mmdRestAlphaTest = sourceMaterial.userData.mmdRestAlphaTest ?? sourceMaterial.alphaTest;
   }
   if (options.respectMaterialShadowFlags !== false && !mmdMaterialCastsShadow(metadata.flags)) {
-    material.castShadowNode = TSL.Fn(() => {
-      TSL.Discard();
-      return TSL.vec4(0, 0, 0, 0);
-    })();
+    if (material.maskShadowNode) {
+      material.maskShadowNode = TSL.bool(false);
+    } else {
+      material.castShadowNode = TSL.Fn(() => {
+        TSL.Discard();
+        return TSL.vec4(0, 0, 0, 0);
+      })();
+    }
   }
   return material;
 }
@@ -174,6 +184,7 @@ export function replaceMmdModelMaterialsWithTsl(
     appendMmdTslOutlineGroups(mesh, options);
   }
   if (sdef) enableMmdTslSdefShadows(mesh);
+  enableMmdTslSubTextureShadows(mesh);
 }
 
 /** @experimental */
@@ -281,7 +292,11 @@ function createMmdTslScreenSpaceOutlineVertexNode(outlineWidth: THREE.Node): THR
   const projectedNormal = pos.xy.sub(pos2.xy);
   const projectedNormalLength = TSL.length(projectedNormal as unknown as THREE.Node);
   const direction = projectedNormal.div(TSL.max(projectedNormalLength, TSL.float(1e-6)));
-  const devicePixelWidth = outlineWidthNode.mul(TSL.screenDPR);
+  const edgeScale = TSL.Fn(({ geometry }: THREE.NodeBuilder) =>
+    geometry.hasAttribute("mmdEdgeScale")
+      ? TSL.attribute<"float">("mmdEdgeScale", "float")
+      : TSL.float(1), "float")();
+  const devicePixelWidth = outlineWidthNode.mul(TSL.screenDPR).mul(edgeScale);
   const clipOffset = direction
     .mul(devicePixelWidth)
     .mul(TSL.float(2))

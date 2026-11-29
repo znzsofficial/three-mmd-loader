@@ -1,7 +1,9 @@
 import * as THREE from "three/webgpu";
+import * as TSL from "three/tsl";
 import { describe, expect, it, vi } from "vitest";
 
 import { MMD_SELF_SHADOW_LAYER } from "../../../src/three/index.js";
+import { replaceMmdModelMaterialsWithTsl } from "../../../src/webgpu/material-assembly.js";
 import {
   createMmdTslShadowCaster,
   disposeMmdTslShadowCaster
@@ -17,6 +19,7 @@ describe("TSL shadow caster", () => {
     a.opacity = 0.98;
     b.userData.mmdMaterial.edgeColor = [0, 0, 0, 0];
     const mesh = createSkinnedMesh(geometry, [a, ground, b, ground]);
+    mesh.castShadow = true;
     const proxy = createMmdTslShadowCaster(mesh, {alphaTest:false, referenceShadow:true});
     if (!proxy) throw new Error("Expected a reference caster");
     const materials = proxy.material as THREE.Material[];
@@ -24,6 +27,78 @@ describe("TSL shadow caster", () => {
     expect(materials[0].userData.mmdReferenceShadowSource).toBe(a);
     expect(materials[1].userData.mmdReferenceShadowSource).toBe(b);
     expect(proxy.geometry.groups).toHaveLength(2);
+    expect(mesh.castShadow).toBe(false);
+    disposeMmdTslShadowCaster(mesh);
+    expect(mesh.castShadow).toBe(true);
+  });
+
+  it("isolates mode 3 overrides per slot and uses the current position in the reference caster", () => {
+    const geometry = createGeometry();
+    geometry.setAttribute("uv1", new THREE.Float32BufferAttribute(new Float32Array(16), 4));
+    const source = Array.from({ length: 4 }, (_, index) => {
+      const material = new THREE.MeshToonMaterial({ map: new THREE.Texture(), alphaTest: 0.5 });
+      material.userData.mmdMaterial = {
+        sphereMode: index < 2 ? "subTexture" : "multiply",
+        flags: { groundShadow: true, selfShadowMap: true }
+      };
+      material.userData.mmdSphereMap = { texture: new THREE.Texture() };
+      return material;
+    });
+    const mesh = createSkinnedMesh(geometry, source);
+    replaceMmdModelMaterialsWithTsl(mesh);
+    const surfaces = mesh.material as THREE.NodeMaterial[];
+    const proxy = createMmdTslShadowCaster(mesh, { alphaTest: false, referenceShadow: true });
+    if (!proxy) throw new Error("Expected a reference caster");
+    const casters = proxy.material as THREE.NodeMaterial[];
+    const referenceCaster = casters.find(material => material.userData.mmdReferenceShadowSource === surfaces[0]);
+    expect(referenceCaster?.maskShadowNode).toBe(surfaces[0].maskShadowNode);
+    expect(proxy.geometry.getAttribute("uv1")).toBe(geometry.getAttribute("uv1"));
+
+    const renderer = new THREE.WebGPURenderer({ canvas: { width: 1, height: 1 } as HTMLCanvasElement });
+    renderer.hasFeature = () => false;
+    const backend = renderer.backend as unknown as {
+      capabilities: { getUniformBufferLimit(): number };
+      createNodeBuilder(object: THREE.Object3D, renderer: THREE.WebGPURenderer):
+        THREE.NodeBuilder & { camera: THREE.Camera; scene: THREE.Scene };
+    };
+    backend.capabilities.getUniformBufferLimit = () => 65536;
+    const camera = new THREE.PerspectiveCamera();
+    const scene = new THREE.Scene();
+    const override = Object.assign(new THREE.NodeMaterial(), { isShadowPassMaterial: true });
+    override.fragmentNode = TSL.vec4(0.37, 0, 0, 1);
+    scene.overrideMaterial = override;
+    const inspect = (draw: THREE.SkinnedMesh, source: THREE.NodeMaterial) => {
+      const stub = {} as Parameters<THREE.SkinnedMesh["onBeforeRender"]>[0];
+      const group = new THREE.Group();
+      draw.onBeforeRender(stub, scene, camera, draw.geometry, source, group);
+      const material = scene.overrideMaterial as THREE.NodeMaterial;
+      const builder = backend.createNodeBuilder(draw, renderer);
+      builder.material = material;
+      builder.camera = camera;
+      builder.scene = scene;
+      builder.build();
+      draw.onAfterRender(stub, scene, camera, draw.geometry, material, group);
+      expect(scene.overrideMaterial).toBe(override);
+      return { material, fragment: builder.fragmentShader!, vertex: builder.vertexShader! };
+    };
+    const first = inspect(mesh, surfaces[0]);
+    expect(first.fragment).toContain("discard");
+    expect(first.fragment).toContain("0.37");
+    expect(first.fragment.match(/\btexture(?:Sample(?:Level)?|Load)\(/g)).toHaveLength(2);
+    expect(first.vertex).toContain("vMmdSubTextureUv");
+    expect(inspect(mesh, surfaces[1]).material).not.toBe(first.material);
+    expect(inspect(mesh, surfaces[2]).material).toBe(override);
+
+    const key = first.material.customProgramCacheKey();
+    surfaces[0].positionNode = TSL.positionLocal.add(TSL.vec3(0.125, 0, 0));
+    const moved = inspect(mesh, surfaces[0]);
+    expect(moved.material).toBe(first.material);
+    expect(moved.material.customProgramCacheKey()).not.toBe(key);
+    expect(moved.vertex).toContain("0.125");
+    expect(inspect(proxy, referenceCaster!).vertex).toContain("0.125");
+    const dispose = vi.spyOn(first.material, "dispose");
+    override.dispose();
+    expect(dispose).toHaveBeenCalledOnce();
     disposeMmdTslShadowCaster(mesh);
   });
   it("combines opaque caster groups into one shadow-only draw", () => {

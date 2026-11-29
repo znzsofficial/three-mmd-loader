@@ -12,6 +12,7 @@ import type { MaterialTransparencyDiagnostic, TextureLoadDiagnostic } from "./ma
 import type { LoaderPerformanceMeasure } from "./performance.js";
 import { MMD_SELF_SHADOW_LAYER } from "./shadow.js";
 import { createMmdMaterialMorphSync } from "./material/material-morph.js";
+import { enableMmdSubTextureShadows } from "./material/material-shadow.js";
 import { createUvMorphSync } from "./uv-morphs.js";
 import type { ModelSource, ModelSourceDiagnostic } from "./modelSource.js";
 import {
@@ -147,6 +148,10 @@ export function createThreeMmdModel({ runtime, morphs = [], ...options }: {
   }
   if (renderOrderMeshes.length > 0) {
     options.mesh.castShadow = false;
+  } else if (bodyMeshes.length > 0) {
+    for (const body of bodyMeshes) enableMmdSubTextureShadows(body, body.userData.mmdMorphSplitBody.materialIndex);
+  } else {
+    enableMmdSubTextureShadows(options.mesh);
   }
   const object = new THREE.Group();
   object.name = options.mesh.name;

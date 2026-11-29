@@ -483,43 +483,60 @@ export function attachMmdSphereTexture(
         "#include <map_pars_fragment>",
         "#define USE_MMD_SPHERE",
         `#define MMD_SPHERE_MODE ${mmdSphereModeToUniform(sphereMode)}`,
-        "uniform sampler2D mmdSphereMap;",
+        ...(subTexture ? [] : ["uniform sampler2D mmdSphereMap;"]),
         "uniform vec4 mmdSphereFactor;",
         "uniform vec4 mmdSphereAddFactor;"
       ].join("\n")
     );
     if (subTexture) {
       if (texture.matrixAutoUpdate) texture.updateMatrix();
-      shader.uniforms.mmdSphereUvTransform = { value: texture.matrix };
-      shader.vertexShader = shader.vertexShader
-        .replace("#include <uv_pars_vertex>", [
-          "#include <uv_pars_vertex>",
-          // Three already declares uv1 for some built-in texture channels.
-          // Reading two components is sufficient for the loader's vec4 PMX attribute.
-          ...(hasSubTextureUv ? ["#ifndef USE_UV1", "attribute vec2 uv1;", "#endif"] : []),
-          "uniform mat3 mmdSphereUvTransform;",
-          "varying vec2 vMmdSubTextureUv;"
-        ].join("\n"))
-        .replace("#include <uv_vertex>", [
-          "#include <uv_vertex>",
-          `vMmdSubTextureUv = ( mmdSphereUvTransform * vec3( ${hasSubTextureUv ? "uv1" : "vec2( 0.0 )"}, 1.0 ) ).xy;`
-        ].join("\n"));
-      shader.fragmentShader = shader.fragmentShader
-        .replace("#include <uv_pars_fragment>", "#include <uv_pars_fragment>\nvarying vec2 vMmdSubTextureUv;")
-        .replace("#include <alphatest_fragment>", [
-          "vec4 ywMmdSubTextureTexel = texture2D( mmdSphereMap, vMmdSubTextureUv );",
-          "diffuseColor.a *= ywMmdSubTextureTexel.a;",
-          // An intentionally color-suppressed PMX material at opacity zero can still write depth.
-          "#ifndef USE_ALPHATEST",
-          "if ( opacity > 0.0 && diffuseColor.a <= 0.0 ) discard;",
-          "#endif",
-          "#include <alphatest_fragment>"
-        ].join("\n"));
+      injectMmdSubTextureSample(shader, shader.uniforms.mmdSphereMap, { value: texture.matrix }, hasSubTextureUv);
+      shader.fragmentShader = shader.fragmentShader.replace("#include <alphatest_fragment>", [
+        // An intentionally color-suppressed PMX material at opacity zero can still write depth.
+        "#ifndef USE_ALPHATEST",
+        "if ( opacity > 0.0 && diffuseColor.a <= 0.0 ) discard;",
+        "#endif",
+        "#include <alphatest_fragment>"
+      ].join("\n"));
     }
   };
   material.customProgramCacheKey = () =>
     `${previousProgramCacheKey()}-yw-mmd-sphere-${sphereMode}${subTexture && hasSubTextureUv ? "-uv1" : ""}`;
   material.needsUpdate = true;
+}
+
+/** Share the evaluated UV1 lookup and alpha multiplication with the caster shaders. */
+export function injectMmdSubTextureSample(
+  shader: THREE.WebGLProgramParametersWithUniforms,
+  map: THREE.IUniform<THREE.Texture | undefined>,
+  transform: THREE.IUniform<THREE.Matrix3>,
+  hasUv1: boolean
+): void {
+  shader.uniforms.mmdSphereMap = map;
+  shader.uniforms.mmdSphereUvTransform = transform;
+  shader.vertexShader = shader.vertexShader
+    .replace("#include <uv_pars_vertex>", [
+      "#include <uv_pars_vertex>",
+      // Three can already declare uv1 for a built-in map channel.
+      ...(hasUv1 ? ["#ifndef USE_UV1", "attribute vec2 uv1;", "#endif"] : []),
+      "uniform mat3 mmdSphereUvTransform;",
+      "varying vec2 vMmdSubTextureUv;"
+    ].join("\n"))
+    .replace("#include <uv_vertex>", [
+      "#include <uv_vertex>",
+      `vMmdSubTextureUv = ( mmdSphereUvTransform * vec3( ${hasUv1 ? "uv1" : "vec2( 0.0 )"}, 1.0 ) ).xy;`
+    ].join("\n"));
+  shader.fragmentShader = shader.fragmentShader
+    .replace("#include <uv_pars_fragment>", [
+      "#include <uv_pars_fragment>",
+      "uniform sampler2D mmdSphereMap;",
+      "varying vec2 vMmdSubTextureUv;"
+    ].join("\n"))
+    .replace("#include <alphatest_fragment>", [
+      "vec4 ywMmdSubTextureTexel = texture2D( mmdSphereMap, vMmdSubTextureUv );",
+      "diffuseColor.a *= ywMmdSubTextureTexel.a;",
+      "#include <alphatest_fragment>"
+    ].join("\n"));
 }
 
 export function mmdSphereModeToUniform(sphereMode: MaterialInfo["sphereMode"]): number {

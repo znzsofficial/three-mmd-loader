@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { attachMmdMaterialFactors, attachMmdSphereTexture } from "../../../src/three/material/material-shader-hooks.js";
 import {
   applyThreeMmdMaterialTextures,
+  createMmdMaterialRenderOrderMeshes,
   createThreeMmdMaterials,
   syncMmdMaterialStates,
   syncMmdSpecularDirection
@@ -231,6 +232,61 @@ describe("Three.js MMD materials", () => {
     expect(material.userData.mmdSphereMap).toBeUndefined();
     expect(material.transparent).toBe(false);
     expect(material.alphaTest).toBe(0);
+  });
+
+  it("uses the live SubTexture on the WebGL shadow-only proxy for directional and point lights", () => {
+    const info = createMaterialInfo({
+      sphereMode: "subTexture", flags: { ...createMaterialInfo().flags, groundShadow: true }
+    });
+    const [source] = createThreeMmdMaterials([info]);
+    const layer = new THREE.Texture();
+    layer.offset.set(0.25, 0.5);
+    attachMmdSphereTexture(source, "subTexture", layer);
+    const geometry = createAlphaEvaluationGeometry();
+    const uv1 = new THREE.Float32BufferAttribute(new Float32Array(12), 4);
+    geometry.setAttribute("uv1", uv1);
+    const mesh = new THREE.SkinnedMesh(geometry, source);
+    mesh.bind(new THREE.Skeleton([new THREE.Bone()]));
+    const [proxy] = createMmdMaterialRenderOrderMeshes({ mesh, materials: [info] }, { shadowOnly: true });
+    const draw = proxy.material as THREE.MeshToonMaterial;
+    const renderer = {} as THREE.WebGLRenderer;
+    const scene = new THREE.Scene();
+    const camera = new THREE.Camera();
+    const group = new THREE.Group();
+    draw.opacity = 0.36;
+    draw.alphaTest = 0.5;
+    draw.map = new THREE.Texture();
+    for (const [caster, original] of [
+      [proxy.customDepthMaterial as THREE.MeshDepthMaterial, THREE.ShaderLib.depth],
+      [proxy.customDistanceMaterial as THREE.MeshDistanceMaterial, THREE.ShaderLib.distance]
+    ] as const) {
+      // WebGLShadowMap transfers the current built-in map and cutoff before this hook.
+      caster.map = draw.map;
+      caster.alphaTest = draw.alphaTest;
+      const compile = () => {
+        proxy.onBeforeShadow(renderer, scene, camera, camera, geometry, caster, group);
+        const shader = { ...original, uniforms: {} } as THREE.WebGLProgramParametersWithUniforms;
+        caster.onBeforeCompile(shader, renderer);
+        proxy.onAfterShadow(renderer, scene, camera, camera, geometry, caster, group);
+        return shader;
+      };
+      geometry.setAttribute("uv1", uv1);
+      const shader = compile();
+      expect(shader.vertexShader).toContain("mmdSphereUvTransform * vec3( uv1, 1.0 )");
+      expect(shader.vertexShader).toContain("matricesSdefEnabled");
+      expect(shader.fragmentShader.match(/texture2D\( mmdSphereMap/g)).toHaveLength(1);
+      expect(shader.fragmentShader.indexOf("diffuseColor.a *= ywMmdSubTextureTexel.a;")).toBeLessThan(
+        shader.fragmentShader.indexOf("#include <alphatest_fragment>")
+      );
+      expect(shader.uniforms.mmdSphereMap.value).toBe(layer);
+      expect(shader.uniforms.mmdSubTextureShadowOpacity.value).toBe(0.36);
+      expect(caster.map).toBe(draw.map);
+      expect(caster.alphaTest).toBe(0.5);
+      const key = caster.customProgramCacheKey();
+      geometry.deleteAttribute("uv1");
+      expect(compile().vertexShader).toContain("mmdSphereUvTransform * vec3( vec2( 0.0 ), 1.0 )");
+      expect(caster.customProgramCacheKey()).not.toBe(key);
+    }
   });
 
   it("marks internally loaded textures as loader-owned for owned disposal", async () => {

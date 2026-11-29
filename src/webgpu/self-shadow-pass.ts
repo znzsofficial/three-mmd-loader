@@ -89,11 +89,17 @@ export function createMmdTslSelfShadowPass(
       const source = material.userData.mmdReferenceShadowSource ?? material;
       if (!castsMmdReferenceShadow(source)) return;
       if (!object.castShadow && !(includeReceivers && object.receiveShadow)) return;
+      const override = scene.overrideMaterial;
       // @ts-expect-error Common Renderer passes renderer/object to the WebGL-typed shadow hooks.
-      object.onBeforeShadow(renderer, object, camera, light.shadow.camera, geometry, scene.overrideMaterial, group);
-      renderer.renderObject(object, scene, camera, geometry, material, group, lightsNode, clippingContext, passId);
-      // @ts-expect-error Same Common Renderer hook signature as onBeforeShadow.
-      object.onAfterShadow(renderer, object, camera, light.shadow.camera, geometry, scene.overrideMaterial, group);
+      object.onBeforeShadow(renderer, object, camera, light.shadow.camera, geometry, override, group);
+      try {
+        renderer.renderObject(object, scene, camera, geometry, material, group, lightsNode, clippingContext, passId);
+      } finally {
+        // The SubTexture draw can use a per-slot override with the same raw z/w output.
+        scene.overrideMaterial = override;
+        // @ts-expect-error Same Common Renderer hook signature as onBeforeShadow.
+        object.onAfterShadow(renderer, object, camera, light.shadow.camera, geometry, override, group);
+      }
     };
   const rendererState = { clearColor: new THREE.Color() } as THREE.RendererUtils.RendererAndSceneState;
   const resetRendererAndSceneState = THREE.RendererUtils.resetRendererAndSceneState as unknown as (

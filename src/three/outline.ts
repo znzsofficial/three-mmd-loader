@@ -7,7 +7,7 @@ import {
   mmdMaterialCastsSelfShadow,
   mmdMaterialSuppressesColorAtAlpha
 } from "./material/material-metadata.js";
-import { createMmdShadowDepthMaterial } from "./material/material-shadow.js";
+import { createMmdShadowDepthMaterial, enableMmdSubTextureShadows, readMmdSubTexture } from "./material/material-shadow.js";
 import { MMD_SELF_SHADOW_LAYER } from "./shadow.js";
 import type {
   MmdMaterialRenderOrderEntry
@@ -405,6 +405,7 @@ export function createMmdMaterialRenderOrderMeshes(
     if (mesh.castShadow) {
       mesh.customDepthMaterial = createMmdShadowDepthMaterial(material);
     }
+    enableMmdSubTextureShadows(mesh);
     mesh.userData.mmdMaterialRenderProxy = { ...entry, start: group.start, count: group.count };
     meshes.push(mesh);
   }
@@ -419,6 +420,8 @@ function createShadowOnlyMaterial(source: THREE.Material): THREE.Material {
     ...material.userData,
     mmdShadowOnlyRenderProxy: true
   };
+  // Material.clone() serializes userData; the depth draw needs the live sampler.
+  if (readMmdSubTexture(source)) material.userData.mmdSphereMap = source.userData.mmdSphereMap;
   return material;
 }
 

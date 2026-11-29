@@ -2,6 +2,7 @@ import type { MaterialFlags } from "../parser/model/modelTypes.js";
 import { MMD_SELF_SHADOW_LAYER } from "../three/shadow.js";
 import * as THREE from "three/webgpu";
 import { enableMmdTslSdefShadows, prepareMmdTslSdefGeometry, setupMmdTslSdefPosition } from "./sdef-skinning.js";
+import { enableMmdTslSubTextureShadows, readMmdTslSubTextureShadowMask } from "./subtexture-shadow.js";
 
 interface MmdShadowMaterialMetadata {
   readonly flags?: Partial<MaterialFlags>;
@@ -31,7 +32,7 @@ interface MmdTslShadowCasterState {
 
 export interface CreateMmdTslShadowCasterOptions {
   readonly shadowLayer?: number;
-  /** Set false to merge texture cutouts into opaque caster buckets for lower shadow cost. */
+  /** Set false to merge cutout buckets; reference SubTexture coverage is still evaluated. */
   readonly alphaTest?: boolean;
   /** Preserve per-material state for MMD's dynamic self-shadow caster rules. */
   readonly referenceShadow?: boolean;
@@ -62,6 +63,24 @@ export function createMmdTslShadowCaster(
     const material = sourceMaterials[group.materialIndex ?? 0];
     if (!material || material.userData.mmdTslOutlineMaterial ||
       (options.referenceShadow ? material.userData.mmdMaterial?.flags?.selfShadowMap !== true : !materialCastsShadow(material))) {
+      continue;
+    }
+    const subTextureMask = readMmdTslSubTextureShadowMask(material);
+    if (subTextureMask && (options.referenceShadow || options.alphaTest !== false)) {
+      // This graph owns the source slot's live opacity, cutoff and samplers.
+      // Two slots cannot share a bucket just because their textures match.
+      let bucket = alphaBuckets.get(material.uuid);
+      if (!bucket) {
+        const caster = new THREE.MeshBasicNodeMaterial({ side: material.side });
+        caster.shadowSide = material.shadowSide ?? material.side;
+        caster.maskShadowNode = subTextureMask;
+        caster.userData.mmdTslSubTextureShadowSource = material;
+        caster.userData.mmdTslShadowCasterMaterial = { alphaTest: true, sourceMaterialUuid: material.uuid };
+        if (options.referenceShadow) caster.userData.mmdReferenceShadowSource = material;
+        bucket = { material: caster, groups: [] };
+        alphaBuckets.set(material.uuid, bucket);
+      }
+      bucket.groups.push(group);
       continue;
     }
     const diffuseMap = readDiffuseMap(material);
@@ -112,6 +131,7 @@ export function createMmdTslShadowCaster(
     for (const material of materials) material.setupPosition = setupMmdTslSdefPosition;
     enableMmdTslSdefShadows(proxy);
   }
+  enableMmdTslSubTextureShadows(proxy);
   proxy.userData.mmdTslShadowCaster = {
     opaqueDraws: opaqueBuckets.size,
     alphaTestDraws: alphaBuckets.size,

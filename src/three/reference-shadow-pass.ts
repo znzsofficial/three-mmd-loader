@@ -4,6 +4,7 @@ import { attachMmdReferenceShadow, type MmdReferenceShadowUniforms } from "./mat
 import { getMmdShadowProjection } from "./mmd-shadow-projection.js";
 import { MMD_SELF_SHADOW_LAYER } from "./shadow.js";
 import { castsMmdReferenceShadow } from "./material/material-shadow-casting.js";
+import { attachMmdSubTextureShadowCoverage, readMmdSubTexture } from "./material/material-shadow.js";
 
 interface Entry {
   mesh: THREE.Mesh;
@@ -54,6 +55,7 @@ export class MmdWebGlReferenceShadowPass {
       const depth = materials.map(material => {
         if (material.userData.mmdMaterial) attachMmdReferenceShadow(material, this.uniforms);
         const caster = new THREE.MeshDepthMaterial({ side: material.side, blending: THREE.NoBlending });
+        const subTexture = readMmdSubTexture(material);
         attachMmdSdefSkinning(caster);
         const compile = caster.onBeforeCompile.bind(caster);
         caster.onBeforeCompile = (shader, renderer) => {
@@ -63,9 +65,34 @@ export class MmdWebGlReferenceShadowPass {
 uniform mat4 mmdReferenceMatrix; varying vec4 vMmdDepth;`)
             .replace("#include <project_vertex>", `#include <project_vertex>
 vMmdDepth = mmdReferenceMatrix * modelMatrix * vec4(transformed, 1.0);`);
-          shader.fragmentShader = `varying vec4 vMmdDepth; void main() { gl_FragColor = vec4(vMmdDepth.z / vMmdDepth.w, 0.0, 0.0, 1.0); }`;
+          const output = "gl_FragColor = vec4(vMmdDepth.z / vMmdDepth.w, 0.0, 0.0, 1.0);";
+          shader.fragmentShader = subTexture ? `
+#include <common>
+#include <uv_pars_fragment>
+#include <map_pars_fragment>
+#include <alphamap_pars_fragment>
+#include <alphatest_pars_fragment>
+varying vec4 vMmdDepth;
+void main() {
+  vec4 diffuseColor = vec4(1.0);
+  #include <map_fragment>
+  #include <alphamap_fragment>
+  #include <alphatest_fragment>
+  ${output}
+}`
+            : `varying vec4 vMmdDepth; void main() { ${output} }`;
         };
         caster.customProgramCacheKey = () => "mmd-reference-depth-sdef";
+        if (subTexture) {
+          const source = material as THREE.MeshToonMaterial;
+          const bind = attachMmdSubTextureShadowCoverage(caster);
+          caster.onBeforeRender = (_renderer, _scene, _camera, geometry) => {
+            caster.map = source.map;
+            caster.alphaMap = source.alphaMap;
+            caster.alphaTest = source.alphaTest;
+            bind(source, geometry.hasAttribute("uv1"));
+          };
+        }
         return caster;
       });
       entries.push({ mesh, source, depth: Array.isArray(source) ? depth : depth[0], sourceMaterials: materials, depthMaterials: depth });
