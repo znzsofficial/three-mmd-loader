@@ -454,6 +454,46 @@ describe("CcdIkSolver", () => {
     expect(Math.abs(rotations[0][0])).toBeGreaterThan(0);
   });
 
+  it.each([
+    { start: 3.12, goal: 3.16, min: 0.01, max: 3.5, expected: 3.16 },
+    { start: 3.16, goal: 3.12, min: 0.01, max: 3.5, expected: 3.12 },
+    { start: -3.12, goal: -3.16, min: -3.5, max: -0.01, expected: -3.16 },
+    { start: 3.12, goal: 3.16, min: -Math.PI, max: Math.PI, expected: 3.16 },
+    { start: 3.12, goal: 3.17, min: -3.13, max: 3.13, expected: 3.13 },
+    { start: -0.7, goal: -0.85, min: -2, max: 0, expected: -0.85 },
+    { start: 0.7, goal: 1.25, min: 0, max: 2, expected: 0.9 }
+  ])("takes a bounded hinge step from $start toward $goal in [$min, $max]", ({
+    start, goal, min, max, expected
+  }) => {
+    const rest: [number, number, number] = [1, 0, 0];
+    const before = eulerXyzToQuaternionForTest([0, 0, start]);
+    const goalPosition = rotateVectorForTest(rest, eulerXyzToQuaternionForTest([0, 0, goal]));
+    const rotations: MutableQuatTuple[] = [[...before], [...IDENTITY], [...IDENTITY]];
+    const result = new CcdIkSolver().solve({
+      bones: [
+        { parentIndex: -1, translation: [0, 0, 0] },
+        { parentIndex: 0, translation: rest },
+        { parentIndex: -1, translation: goalPosition }
+      ],
+      pose: { rotations },
+      chains: [{
+        goalBoneIndex: 2,
+        effectorBoneIndex: 1,
+        links: [{ boneIndex: 0, angleLimit: { minimumAngle: [0, 0, min], maximumAngle: [0, 0, max] } }],
+        iterationCount: 1,
+        maxAnglePerIteration: 0.2
+      }]
+    });
+    const [x, y] = rotateVectorForTest(rest, rotations[0]);
+    const signedStep = Math.atan2(
+      Math.cos(start) * y - Math.sin(start) * x,
+      Math.cos(start) * x + Math.sin(start) * y
+    );
+    expect(signedStep).toBeCloseTo(expected - start, 5);
+    expect(Math.abs(signedStep)).toBeLessThanOrEqual(0.200001);
+    expect(result.finalDistances[0]).toBeCloseTo(2 * Math.sin(Math.abs(goal - expected) / 2), 5);
+  });
+
   it("solves a two-bone single-axis plane chain through iterative CCD", () => {
     const bones: CcdIkBone[] = [
       { parentIndex: -1, translation: [0, 0, 0] },

@@ -3,7 +3,6 @@ import {
   applyEffectiveRotation,
   axisAngleQuaternionInto,
   clamp,
-  dotVectors,
   invertQuaternionInto,
   multiplyQuaternionsInto,
   normalizeVectorInto,
@@ -97,41 +96,49 @@ export function solvePlaneLink({
     rotateVectorByQuaternionInto(chainIkVector, localAxisInverse, chainIkVector);
     rotateVectorByQuaternionInto(chainTargetVector, localAxisInverse, chainTargetVector);
   }
-  const dot = clamp(dotVectors(chainTargetVector, chainIkVector), -1, 1);
-  const rawAngle = Math.acos(dot);
-  const angle = Math.min(rawAngle, limitAngle);
-  const targetVec1 = rotateVectorByQuaternionInto(
-    chainTargetVector,
-    axisAngleQuaternionInto(rotateAxis, angle, quaternionScratch[0]),
-    vectorScratch[3]
-  );
-  const targetVec2 = rotateVectorByQuaternionInto(
-    chainTargetVector,
-    axisAngleQuaternionInto(rotateAxis, -angle, quaternionScratch[0]),
-    vectorScratch[4]
-  );
+  const first = (axisIndex + 1) % 3;
+  const second = (axisIndex + 2) % 3;
+  const sine = chainTargetVector[first] * chainIkVector[second] -
+    chainTargetVector[second] * chainIkVector[first];
+  const cosine = chainTargetVector[first] * chainIkVector[first] +
+    chainTargetVector[second] * chainIkVector[second];
+  const baseRotation = baseRotations[link.boneIndex];
+  const lower = limits.lower[axisIndex];
+  const upper = limits.upper[axisIndex];
+  const turn = 2 * Math.PI;
+  const midpoint = (lower + upper) * 0.5;
   const state = chainState[linkIndex];
-  let newAngle = state.planeModeAngle;
-  const signedAngle =
-    dotVectors(targetVec1, chainIkVector) > dotVectors(targetVec2, chainIkVector) ? angle : -angle;
-  newAngle += signedAngle;
   if (iteration === 0) {
-    const lower = limits.lower[axisIndex];
-    const upper = limits.upper[axisIndex];
-    if (newAngle < lower || newAngle > upper) {
-      if (-newAngle > lower && -newAngle < upper) {
-        newAngle *= -1;
-      } else {
-        const half = (lower + upper) * 0.5;
-        if (Math.abs(half - newAngle) > Math.abs(half + newAngle)) {
-          newAngle *= -1;
-        }
-      }
+    const localBase = localAxisBasis && localAxisInverse
+      ? multiplyQuaternionsInto(
+          multiplyQuaternionsInto(localAxisInverse, baseRotation, quaternionScratch[0]),
+          localAxisBasis,
+          quaternionScratch[0]
+        )
+      : baseRotation;
+    // Seed from the authored pose in the same turn as its limits. A delta
+    // measured from this pose must never be applied as an absolute angle.
+    const twist = 2 * Math.atan2(localBase[axisIndex], localBase[3]);
+    const start = twist + turn * Math.round((midpoint - twist) / turn);
+    if (start >= lower - 1e-7 && start <= upper + 1e-7) {
+      state.planeModeAngle = clamp(start, lower, upper);
     }
   }
-  newAngle = clamp(newAngle, limits.lower[axisIndex], limits.upper[axisIndex]);
+  if (Math.hypot(sine, cosine) < 1e-10) return;
+  const step = clamp(Math.atan2(sine, cosine), -limitAngle, limitAngle);
+  let newAngle = state.planeModeAngle + step;
+  if (upper - lower < turn) {
+    // Preserve the initial knee bend choice from a neutral pose. Once a
+    // hinge is bent, never reflect it across the entire permitted interval.
+    if (iteration === 0 && state.planeModeAngle === 0 &&
+        (newAngle < lower || newAngle > upper) &&
+        Math.abs(midpoint + newAngle) < Math.abs(midpoint - newAngle)) {
+      newAngle *= -1;
+    }
+    newAngle = clamp(newAngle, lower, upper);
+  }
+  // A full-turn interval has no physical stop at its equivalent endpoints.
   state.planeModeAngle = newAngle;
-  const baseRotation = baseRotations[link.boneIndex];
   const localChainRotation = axisAngleQuaternionInto(rotateAxis, newAngle, quaternionScratch[2]);
   const chainRotation =
     localAxisBasis && localAxisInverse

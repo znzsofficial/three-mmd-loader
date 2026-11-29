@@ -64,7 +64,15 @@ export function createPmdEdgeIkModel(): Uint8Array {
   }
 }
 
-export function createPmxIkModel(): Uint8Array {
+export function createPmxIkModel({
+  goalAngle,
+  stepLimit = 0.1,
+  hinge
+}: {
+  goalAngle?: number;
+  stepLimit?: number;
+  hinge?: readonly [number, number];
+} = {}): Uint8Array {
   const { bytes, u8, u16, u32, f32, floats, fixedText } = binaryWriter();
   fixedText("PMX ", 4);
   f32(2);
@@ -81,13 +89,16 @@ export function createPmxIkModel(): Uint8Array {
   u32(3);
   bone("link", -1, 0, 0x001a, 0, 0);
   bone("effector", 0, 0, 0x001a, 1, 0);
-  bone("goal", -1, 1, 0x003e, 0, 1);
+  const goalX = goalAngle === undefined ? 0 : Math.cos(goalAngle);
+  const goalY = goalAngle === undefined ? 1 : Math.sin(goalAngle);
+  bone("goal", -1, 1, 0x003e, goalX, goalY);
   u8(1); // Effector.
   u32(1); // Iterations.
-  f32(0.1);
+  f32(stepLimit);
   u32(1); // Link count.
   u8(0); // Link.
-  u8(0); // No link axis limits.
+  u8(hinge ? 1 : 0);
+  if (hinge) floats(0, 0, hinge[0], 0, 0, hinge[1]);
 
   u32(0); // Morphs.
   u32(0); // Display frames.
