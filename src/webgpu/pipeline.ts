@@ -53,6 +53,8 @@ export interface MmdTslPipelineAttachOptions {
   /** Skip unchanged sparse compute groups for this mesh only. External GPU
    * writers must invalidateMmdTslSparseMorphOutputs(mesh) before writing. */
   readonly reuseSparseMorphOutputs?: boolean;
+  /** Let native Three r187 use one bone uniform for surface and outline draws of this mesh. */
+  readonly shareBoneMatrices?: boolean;
   readonly selfShadowEnabled?: boolean;
   /** @deprecated Use selfShadowEnabled. Will be removed in 1.0.0. */
   readonly selfShadow?: boolean;
@@ -254,6 +256,7 @@ function createInitializedPipeline(
       model.mesh.userData.mmdTslSparsePositionMorphs = sparseMorphs;
       const assemblyOptions: MmdTslMaterialAssemblyOptions = {
         appendOutlineGroups: options.appendOutlineGroups !== false,
+        shareBoneMatrices: attachOptions.shareBoneMatrices === true,
         respectMaterialShadowFlags: options.respectMaterialShadowFlags !== false,
         dedicatedShadowVisibilityNode: selfShadowPass?.visibilityNode,
         reversedDepth: renderer.reversedDepthBuffer === true

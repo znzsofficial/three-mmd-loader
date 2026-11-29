@@ -7,7 +7,7 @@ import {
   syncMmdTslMaterialState,
   type MmdTslMaterialCoreOptions
 } from "./material-core.js";
-import { enableMmdTslSdefShadows, prepareMmdTslSdefGeometry, setupMmdTslSdefPosition } from "./sdef-skinning.js";
+import { enableMmdTslSdefShadows, prepareMmdTslSdefGeometry, setupMmdTslSdefPosition, setupMmdTslSharedPosition } from "./sdef-skinning.js";
 import { enableMmdTslSubTextureShadows } from "./subtexture-shadow.js";
 
 type MmdSourceMaterial = THREE.Material & {
@@ -47,6 +47,7 @@ export interface MmdTslMaterialAssemblyOptions {
   readonly respectMaterialShadowFlags?: boolean;
   readonly appendOutlineGroups?: boolean;
   readonly forceOutlineGroups?: boolean;
+  readonly shareBoneMatrices?: boolean;
   readonly dedicatedShadowVisibilityNode?: THREE.Node<"float">;
   /**
    * When true, materials emit gamma-space composite RGB and must be paired with
@@ -173,7 +174,8 @@ export function replaceMmdModelMaterialsWithTsl(
   const sourceMaterials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
   const nodeMaterials = sourceMaterials.map((sourceMaterial) => {
     const nodeMaterial = createMmdTslMaterialFromSource(sourceMaterial, options);
-    if (sdef) nodeMaterial.setupPosition = setupMmdTslSdefPosition;
+    if (options.shareBoneMatrices) nodeMaterial.setupPosition = setupMmdTslSharedPosition;
+    else if (sdef) nodeMaterial.setupPosition = setupMmdTslSdefPosition;
     // Replacement transfers the source material's lifetime to the node
     // material without disposing textures that remain in the TSL graph.
     nodeMaterial.addEventListener("dispose", disposeSourceMaterialOnce(sourceMaterial));
@@ -212,7 +214,8 @@ export function appendMmdTslOutlineGroups(
       continue;
     }
     const outlineMaterial = createMmdTslOutlineMaterial(metadata, options, group.materialIndex);
-    if (sdef) outlineMaterial.setupPosition = setupMmdTslSdefPosition;
+    if (options.shareBoneMatrices) outlineMaterial.setupPosition = setupMmdTslSharedPosition;
+    else if (sdef) outlineMaterial.setupPosition = setupMmdTslSdefPosition;
     const outlineMaterialIndex = materialList.length;
     materialList.push(outlineMaterial);
     mesh.geometry.addGroup(group.start, group.count, outlineMaterialIndex);

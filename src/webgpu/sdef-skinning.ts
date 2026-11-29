@@ -1,5 +1,6 @@
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
+import { canShareMmdTslBonePalette, sharedMmdTslBonePalette } from "./bone-palette.js";
 
 const sdefCenter = "mmdTslSdefCenter"; // xyz: C, w: per-vertex SDEF enable
 const sdefOffset0 = "mmdTslSdefRW0";
@@ -104,7 +105,15 @@ function unbindPosition(bind: Mat4, point: Vec3): Vec3 {
 
 type BoneIndex = THREE.Node<"uint">;
 
-function boneMatrices(builder: THREE.NodeBuilder, mesh: THREE.SkinnedMesh): (index: BoneIndex) => Mat4 {
+function boneMatrices(
+  builder: THREE.NodeBuilder,
+  mesh: THREE.SkinnedMesh,
+  shared: boolean
+): (index: BoneIndex) => Mat4 {
+  if (shared) {
+    const palette = sharedMmdTslBonePalette(builder, mesh);
+    return (index) => palette.element(index) as Mat4;
+  }
   const count = mesh.skeleton.bones.length;
   const native = builder as THREE.NodeBuilder & { getUniformBufferLimit(): number };
   if (threeRevision < 186 || count * 64 <= native.getUniformBufferLimit()) {
@@ -136,9 +145,9 @@ function boneMatrices(builder: THREE.NodeBuilder, mesh: THREE.SkinnedMesh): (ind
   };
 }
 
-const applySdef = TSL.Fn(([position, normal, tangent]: [Vec3, Vec3, Vec3], builder: THREE.NodeBuilder) => {
+function applySdef(builder: THREE.NodeBuilder, position: Vec3, normal: Vec3, tangent: Vec3, shared: boolean): void {
   const { geometry } = builder;
-  const palette = boneMatrices(builder, builder.object as THREE.SkinnedMesh);
+  const palette = boneMatrices(builder, builder.object as THREE.SkinnedMesh, shared);
   const index = TSL.attribute<"uvec4">("skinIndex", "uvec4");
   const weight = TSL.attribute<"vec4">("skinWeight", "vec4");
   const bind = TSL.reference("bindMatrix", "mat4", undefined);
@@ -159,13 +168,52 @@ const applySdef = TSL.Fn(([position, normal, tangent]: [Vec3, Vec3, Vec3], build
     TSL.normalLocal.assign(rotate(rotation, normal));
     if (geometry.hasAttribute("tangent")) TSL.tangentLocal.assign(rotate(rotation, tangent));
   }
+}
+
+// Same linear position/normal expressions as Three's Skinning.js; only the
+// backing UBO changes. The two branches share the same TSL buffer node.
+const applySharedLinearSkinning = TSL.Fn((builder: THREE.NodeBuilder) => {
+  const palette = boneMatrices(builder, builder.object as THREE.SkinnedMesh, true);
+  const index = TSL.attribute<"uvec4">("skinIndex", "uvec4");
+  const weight = TSL.attribute<"vec4">("skinWeight", "vec4");
+  const bind = TSL.reference("bindMatrix", "mat4", undefined);
+  const bindInverse = TSL.reference("bindMatrixInverse", "mat4", undefined);
+  // r184's TypeScript overloads omit matrix-scalar multiplication.
+  const weighted = (bone: BoneIndex, factor: THREE.Node<"float">) =>
+    (palette(bone) as unknown as { mul(scale: THREE.Node<"float">): Mat4 }).mul(factor).toVar();
+  const a = weighted(index.x, weight.x);
+  const b = weighted(index.y, weight.y);
+  const c = weighted(index.z, weight.z);
+  const d = weighted(index.w, weight.w);
+  const skinVertex = bind.mul(TSL.vec4(TSL.positionLocal, 1)).toVar();
+  const position = a.mul(skinVertex).add(b.mul(skinVertex)).add(c.mul(skinVertex)).add(d.mul(skinVertex));
+  TSL.positionLocal.assign(bindInverse.mul(position).xyz);
+  if (builder.geometry.hasAttribute("normal")) {
+    const transform = bindInverse.mul(a.add(b).add(c).add(d)).mul(bind).toMat3().toVar();
+    TSL.normalLocal.assign(transform.mul(TSL.normalLocal));
+    if (builder.geometry.hasAttribute("tangent")) TSL.tangentLocal.assign(transform.mul(TSL.tangentLocal));
+  }
 }, "void");
 
 /** Shared body, edge and shadow vertex setup; safe to call on another NodeMaterial. */
 export function setupMmdTslSdefPosition(this: THREE.NodeMaterial, builder: THREE.NodeBuilder): THREE.Node {
+  return setupSkinningPosition.call(this, builder, false);
+}
+
+export function setupMmdTslSharedPosition(this: THREE.NodeMaterial, builder: THREE.NodeBuilder): THREE.Node {
+  return setupSkinningPosition.call(this, builder, true);
+}
+
+function setupSkinningPosition(
+  this: THREE.NodeMaterial,
+  builder: THREE.NodeBuilder,
+  shareBoneMatrices: boolean
+): THREE.Node {
   const { geometry } = builder;
   const mesh = builder.object as THREE.SkinnedMesh;
-  if (!mesh.isSkinnedMesh || !geometry.hasAttribute(sdefCenter)) {
+  const sdef = mesh.isSkinnedMesh && geometry.hasAttribute(sdefCenter);
+  const shared = mesh.isSkinnedMesh && shareBoneMatrices && canShareMmdTslBonePalette(builder, mesh);
+  if (!sdef && !shared) {
     return THREE.NodeMaterial.prototype.setupPosition.call(this, builder);
   }
 
@@ -181,17 +229,24 @@ export function setupMmdTslSdefPosition(this: THREE.NodeMaterial, builder: THREE
   }
   // Seed the live varyings outside either branch, after any dense morphs or
   // outline normal seed. Sparse morphs arrive through the position attribute.
-  const position = TSL.positionLocal.toVar();
-  const normal = geometry.hasAttribute("normal") ? TSL.normalLocal.toVar() : TSL.vec3(0);
-  const tangent = geometry.hasAttribute("tangent") ? TSL.tangentLocal.toVar() : TSL.vec3(0);
-  TSL.If(TSL.attribute<"vec4">(sdefCenter, "vec4").w.greaterThanEqual(0.5), () => {
-    applySdef(position, normal, tangent);
-  }).Else(() => {
-    // Keep Three's existing BDEF (also used for QDEF in TSL) and its
-    // frame-scoped skeleton update, registered when this shader is built.
-    const skin = TSL.skinning(mesh);
-    if (threeRevision < 185) skin.toStack();
-  });
+  const applyLinear = (): void => {
+    if (shared) {
+      applySharedLinearSkinning();
+    } else {
+      const skin = TSL.skinning(mesh);
+      if (threeRevision < 185) skin.toStack();
+    }
+  };
+  if (sdef) {
+    const position = TSL.positionLocal.toVar();
+    const normal = geometry.hasAttribute("normal") ? TSL.normalLocal.toVar() : TSL.vec3(0);
+    const tangent = geometry.hasAttribute("tangent") ? TSL.tangentLocal.toVar() : TSL.vec3(0);
+    TSL.If(TSL.attribute<"vec4">(sdefCenter, "vec4").w.greaterThanEqual(0.5), () => {
+      applySdef(builder, position, normal, tangent, shared);
+    }).Else(applyLinear);
+  } else {
+    applyLinear();
+  }
 
   if ((this as THREE.NodeMaterial & { displacementMap?: THREE.Texture | null }).displacementMap) {
     const map = TSL.materialReference("displacementMap", "texture") as unknown as Vec4;

@@ -2191,6 +2191,7 @@ interface MmdTslMaterialAssemblyOptions
   readonly legacySrgbFramebuffer?: boolean | undefined
   readonly respectMaterialShadowFlags?: boolean | undefined
   readonly reversedDepth?: boolean | undefined
+  readonly shareBoneMatrices?: boolean | undefined
 interface MmdTslMaterialCoreOptions
   readonly ambient?: readonly [number, number, number] | undefined
   readonly dedicatedShadowVisibilityNode?: Node<"float"> | undefined
@@ -2248,6 +2249,7 @@ interface MmdTslPipelineAttachOptions
   readonly reuseSparseMorphOutputs?: boolean | undefined
   readonly selfShadow?: boolean | undefined  @deprecated
   readonly selfShadowEnabled?: boolean | undefined
+  readonly shareBoneMatrices?: boolean | undefined
   readonly sparseMorphs?: boolean | undefined
 interface MmdTslPipelineModel
   readonly mesh: SkinnedMesh<BufferGeometry<NormalBufferAttributes, BufferGeometryEventMap>, Material<MaterialEventMap> | Material<MaterialEventMap>[], Object3DEventMap>
