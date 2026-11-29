@@ -32,13 +32,16 @@ describe("TSL SDEF vertex setup", () => {
     auxiliary.setupPosition = body.setupPosition;
     auxiliary.positionNode = TSL.positionLocal.add(TSL.vec3(0.125, 0, 0));
     const shader = emitVertexShader(mesh, auxiliary);
-    const morph = shader.indexOf("textureLoad(");
-    const skin = shader.indexOf("mmdTslSdefCenter.w");
+    const entry = shader.indexOf("@vertex");
+    expect(entry).toBeGreaterThanOrEqual(0);
+    const vertex = shader.slice(entry);
+    const morph = vertex.indexOf("textureLoad(");
+    const skin = vertex.indexOf("mmdTslSdefCenter.w");
     expect(morph).toBeGreaterThanOrEqual(0);
     expect(skin).toBeGreaterThan(morph);
     expect(shader).toContain("mmdTslSdefRW0");
     expect(shader).toContain("mmdTslSdefRW1");
-    expect(shader.indexOf("0.125")).toBeGreaterThan(skin);
+    expect(vertex.indexOf("0.125")).toBeGreaterThan(skin);
   });
 
   it("uses one setup on body and compact casters and restores Three's shadow override", () => {

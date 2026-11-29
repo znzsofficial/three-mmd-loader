@@ -171,9 +171,13 @@ export function setupMmdTslSdefPosition(this: THREE.NodeMaterial, builder: THREE
 
   const morphs = geometry.morphAttributes;
   if (morphs.position?.length || morphs.normal?.length || morphs.color?.length) {
-    const morph = TSL.morphReference(mesh);
-    // r184 needs the explicit stack call; from r185 these are statements.
-    if (threeRevision < 185) morph.toStack();
+    if (threeRevision < 185) {
+      // Legacy MorphNode appends its writes while it builds. Give those writes
+      // their own stack, ahead of the SDEF position and normal snapshots.
+      TSL.Fn(() => { TSL.morphReference(mesh).toStack(); }, "void")();
+    } else {
+      TSL.morphReference(mesh);
+    }
   }
   // Seed the live varyings outside either branch, after any dense morphs or
   // outline normal seed. Sparse morphs arrive through the position attribute.
