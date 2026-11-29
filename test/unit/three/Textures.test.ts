@@ -13,6 +13,7 @@ import {
   normalizeMmdTexturePath,
   resolveMmdToonTextureReference
 } from "../../../src/three/textures.js";
+import { resolveAdjacentTexture } from "../../../src/three/texture-source.js";
 import {
   createFallbackMmdMaterial,
   configureMmdTexture,
@@ -122,6 +123,39 @@ describe("MMD texture path utilities", () => {
       resolver?.resolve("textures\\face.bmp", "https://example.test/models/character/model.pmx")
     ).resolves.toBe("https://example.test/models/character/textures/face.bmp");
     expect(createTextureResolver()).toBeUndefined();
+  });
+
+  it("encodes relative filenames once while retaining explicit URL syntax", () => {
+    const modelUrl = "https://example.test/pack/models/model.pmx?revision=2";
+    expect(resolveAdjacentTexture("..\\tex//顔/a b#c?.tga", modelUrl)).toBe(
+      "https://example.test/pack/tex/%E9%A1%94/a%20b%23c%3F.tga"
+    );
+    expect(resolveAdjacentTexture("../tex/%e9%a1%94/a%20b%23c%3f.tga", modelUrl)).toBe(
+      "https://example.test/pack/tex/%E9%A1%94/a%20b%23c%3F.tga"
+    );
+    expect(resolveAdjacentTexture("tex\\100% paint.tga", "models/model.pmx")).toBe("models/tex/100%25%20paint.tga");
+    expect(resolveAdjacentTexture("tex/%25FF.tga", modelUrl)).toBe("https://example.test/pack/models/tex/%25FF.tga");
+    expect(resolveAdjacentTexture("/images/a#b.tga", modelUrl)).toBe("https://example.test/images/a%23b.tga");
+
+    for (const url of [
+      "https://cdn.example.test/a%23b.png?v=2#crop",
+      "data:image/png;base64,YQ==",
+      "blob:https://example.test/image",
+    ]) {
+      expect(resolveAdjacentTexture(url, modelUrl)).toBe(url);
+    }
+    expect(resolveAdjacentTexture("//cdn.example.test/a.png?v=2#crop", modelUrl)).toBe("https://cdn.example.test/a.png?v=2#crop");
+  });
+
+  it("does not give escaped relative filenames a different directory or URL authority", () => {
+    const modelUrl = "https://example.test/models/model.pmx";
+    for (const path of [
+      "%2e%2E/tile.tga", "%252e%252e/tile.tga", "tex%2ftile.tga", "tex%255ctile.tga",
+      "tex/tile%00.tga", "%2f%2fcdn.example.test/tile.tga", "\\\\cdn.example.test\\tile.tga",
+    ]) {
+      expect(resolveAdjacentTexture(path, modelUrl), path).toBeUndefined();
+    }
+    expect(resolveAdjacentTexture("https%3Aother.tga", modelUrl)).toBe("https://example.test/models/https%3Aother.tga");
   });
 
   it("generates shared toon texture paths and built-in toon maps", () => {

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DefaultMmdRuntime, MmdAnimRuntime } from "../../../src/runtime/index.js";
 import { FallbackCore } from "../../../src/parser/index.js";
-import { MMD_SELF_SHADOW_LAYER, ThreeMmdLoader } from "../../../src/index.js";
+import { MMD_SELF_SHADOW_LAYER, ThreeMmdLoader, disposeMmdModel } from "../../../src/index.js";
 import type {
   MmdAnimation,
   MmdCore,
@@ -22,6 +22,7 @@ import { syncMorphSplitTargetInfluences } from "../../../src/runtime/morphSplitS
 describe("ThreeMmdLoader", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("preserves construction options as a public facade shell", () => {
@@ -791,6 +792,34 @@ describe("ThreeMmdLoader", () => {
     expect(material.map?.wrapS).toBe(THREE.RepeatWrapping);
     expect(material.map?.wrapT).toBe(THREE.RepeatWrapping);
   });
+
+  it.each(["..\\textures/顔\\a b#c.tga", "../textures\\%E9%A1%94/a%20b%23c.tga"])(
+    "loads an adjacent TGA referenced by a PMX: %s",
+    async (texturePath) => {
+      const bytes = createMinimalPmxModelBytes({ materialCount: 1, triangle: true, texturePath });
+      const tga = new Uint8Array([
+        0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 0x20, 7, 18, 29, 255
+      ]);
+      const fixtureUrl = "https://example.test/fixture/";
+      const modelUrl = `${fixtureUrl}models/model.pmx`;
+      const textureUrl = `${fixtureUrl}textures/%E9%A1%94/a%20b%23c.tga`;
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (source) => {
+        if (String(source) === modelUrl) return new Response(bytes.slice().buffer);
+        if (String(source) === textureUrl) return new Response(tga);
+        return new Response(null, { status: 404 });
+      });
+      const model = await new ThreeMmdLoader().loadModel(modelUrl);
+      try {
+        const requests = fetch.mock.calls.map(([source]) => String(source)).filter((url) => url.startsWith(fixtureUrl));
+        expect(requests).toEqual([modelUrl, textureUrl]);
+        expect(model.diagnostics.textures).toEqual([]);
+        const material = Array.isArray(model.mesh.material) ? model.mesh.material[0] : model.mesh.material;
+        expect((material.map as THREE.DataTexture).image.data).toEqual(new Uint8Array([29, 18, 7, 255]));
+      } finally {
+        disposeMmdModel(model, { textures: "owned" });
+      }
+    }
+  );
 
   it("enables geometry-aware alpha internally for default MMD-compatible outlines", async () => {
     const texture = createReadableAlphaDataTexture();
