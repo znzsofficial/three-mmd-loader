@@ -2,8 +2,15 @@ import type * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
 
 type ShadowOverride = THREE.NodeMaterial & { isShadowPassMaterial: true };
+type SubTextureSurface = THREE.NodeMaterial & { alphaMap?: THREE.Texture | null };
+type ShadowVariant = ReturnType<typeof createShadowVariant> & {
+  surface: SubTextureSurface;
+  release: () => void;
+};
 
-function readSubTextureSurface(material: THREE.Material): THREE.NodeMaterial | undefined {
+const installed = new WeakSet<THREE.Mesh>();
+
+function readSubTextureSurface(material: THREE.Material): SubTextureSurface | undefined {
   const source = material.userData.mmdTslSubTextureShadowSource ?? material;
   return source.userData.mmdTslHasSubTexture === true ? source : undefined;
 }
@@ -14,14 +21,19 @@ export function readMmdTslSubTextureShadowMask(material: THREE.Material): THREE.
 
 /** Use the surface's binary mask in both Three's depth pass and the R32F reference pass. */
 export function enableMmdTslSubTextureShadows(mesh: THREE.Mesh): void {
+  if (installed.has(mesh)) return;
   const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
   if (!materials.some(readMmdTslSubTextureShadowMask)) return;
+  installed.add(mesh);
 
-  const variants = new WeakMap<ShadowOverride, WeakMap<THREE.Material, ReturnType<typeof createShadowVariant>>>();
+  const variants = new WeakMap<ShadowOverride, WeakMap<THREE.Material, ShadowVariant>>();
   const releases = new Set<() => void>();
-  mesh.geometry.addEventListener("dispose", () => {
+  let geometry: THREE.BufferGeometry | undefined;
+  function releaseGeometry(): void {
+    geometry?.removeEventListener("dispose", releaseGeometry);
+    geometry = undefined;
     for (const release of releases) release();
-  });
+  }
 
   const before = mesh.onBeforeRender;
   const after = mesh.onAfterRender;
@@ -39,27 +51,36 @@ export function enableMmdTslSubTextureShadows(mesh: THREE.Mesh): void {
     const surface = readSubTextureSurface(source);
     if (!surface?.maskShadowNode) return;
 
+    if (geometry !== args[3]) {
+      releaseGeometry();
+      geometry = args[3];
+      geometry.addEventListener("dispose", releaseGeometry);
+    }
     let bySource = variants.get(override);
     if (!bySource) variants.set(override, bySource = new WeakMap());
     let variant = bySource.get(source);
-    if (!variant) {
+    if (variant?.surface !== surface) {
+      variant?.release();
       // r184 caches overrides by object and override identity, not source slot.
       // Keep one identity per slot and light. A fragment override also bypasses
       // Three's separate map/alphaTest path and preserves the reference z/w output.
       const created = createShadowVariant(override, surface);
       const record = bySource;
       const release = () => {
+        if (!releases.delete(release)) return;
         override.removeEventListener("dispose", release);
         source.removeEventListener("dispose", release);
+        if (source !== surface) surface.removeEventListener("dispose", release);
         record.delete(source);
-        releases.delete(release);
+        if (active?.current === created.material) restore();
         created.material.dispose();
       };
       override.addEventListener("dispose", release);
       source.addEventListener("dispose", release);
+      if (source !== surface) surface.addEventListener("dispose", release);
       releases.add(release);
-      bySource.set(source, created);
-      variant = created;
+      variant = { ...created, surface, release };
+      bySource.set(source, variant);
     }
     variant.sync();
     active = { scene, previous: override, current: variant.material };
@@ -71,7 +92,7 @@ export function enableMmdTslSubTextureShadows(mesh: THREE.Mesh): void {
   };
 }
 
-function createShadowVariant(override: ShadowOverride, surface: THREE.NodeMaterial) {
+function createShadowVariant(override: ShadowOverride, surface: SubTextureSurface) {
   const material = override.clone();
   material.isShadowPassMaterial = true;
   material.forceSinglePass = true;
@@ -83,6 +104,8 @@ function createShadowVariant(override: ShadowOverride, surface: THREE.NodeMateri
   })();
   let position = surface.castShadowPositionNode ?? surface.positionNode;
   let setupPosition = surface.setupPosition;
+  let sourceVersion = surface.version;
+  let alphaMapChannel = surface.alphaMap?.channel;
   let revision = 0;
   const key = material.customProgramCacheKey.bind(material);
   material.customProgramCacheKey = () => `${key()}-mmd-subtexture-${revision}`;
@@ -102,10 +125,16 @@ function createShadowVariant(override: ShadowOverride, surface: THREE.NodeMateri
     sync() {
       const nextMask = surface.maskShadowNode as THREE.Node<"bool">;
       const nextPosition = surface.castShadowPositionNode ?? surface.positionNode;
-      if (mask !== nextMask || position !== nextPosition || setupPosition !== surface.setupPosition) {
+      const nextAlphaMapChannel = surface.alphaMap?.channel;
+      // alphaMap presence and its UV set are baked into the mask at compile
+      // time, even when a caller edits the texture without bumping the source version.
+      if (mask !== nextMask || position !== nextPosition || setupPosition !== surface.setupPosition ||
+          sourceVersion !== surface.version || alphaMapChannel !== nextAlphaMapChannel) {
         mask = nextMask;
         position = nextPosition;
         setupPosition = surface.setupPosition;
+        sourceVersion = surface.version;
+        alphaMapChannel = nextAlphaMapChannel;
         revision++;
         material.needsUpdate = true;
       }

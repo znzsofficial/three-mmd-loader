@@ -25,6 +25,7 @@ interface ShadowGeometryGroup {
 
 interface MmdTslShadowCasterState {
   readonly proxy: THREE.SkinnedMesh;
+  readonly sourceGeometry: THREE.BufferGeometry;
   readonly originalCastShadow: boolean;
   readonly originalLayersMask: number;
   readonly onSourceGeometryDispose: () => void;
@@ -73,7 +74,6 @@ export function createMmdTslShadowCaster(
       if (!bucket) {
         const caster = new THREE.MeshBasicNodeMaterial({ side: material.side });
         caster.shadowSide = material.shadowSide ?? material.side;
-        caster.maskShadowNode = subTextureMask;
         caster.userData.mmdTslSubTextureShadowSource = material;
         caster.userData.mmdTslShadowCasterMaterial = { alphaTest: true, sourceMaterialUuid: material.uuid };
         if (options.referenceShadow) caster.userData.mmdReferenceShadowSource = material;
@@ -95,13 +95,12 @@ export function createMmdTslShadowCaster(
       bucket.groups.push(group);
       continue;
     }
-    const key = `${diffuseMap.uuid}:${material.alphaTest}:${shadowSideKey(material)}`;
+    const key = options.referenceShadow ? material.uuid : `${diffuseMap.uuid}:${material.alphaTest}:${shadowSideKey(material)}`;
     let bucket = alphaBuckets.get(key);
     if (!bucket) {
-      bucket = {
-        material: createAlphaTestShadowMaterial(material, diffuseMap),
-        groups: []
-      };
+      const caster = createAlphaTestShadowMaterial(material, diffuseMap);
+      if (options.referenceShadow) caster.userData.mmdReferenceShadowSource = material;
+      bucket = { material: caster, groups: [] };
       alphaBuckets.set(key, bucket);
     }
     bucket.groups.push(group);
@@ -140,21 +139,23 @@ export function createMmdTslShadowCaster(
 
   const originalCastShadow = mesh.castShadow;
   const originalLayersMask = mesh.layers.mask;
+  const sourceGeometry = mesh.geometry;
   mesh.castShadow = false;
   mesh.layers.disable(normalizeShadowLayer(options.shadowLayer));
   mesh.add(proxy);
 
   const onSourceGeometryDispose = (): void => {
-    releaseMmdTslShadowCaster(mesh, false);
+    releaseMmdTslShadowCaster(mesh, mesh.geometry !== sourceGeometry);
   };
   const state: MmdTslShadowCasterState = {
     proxy,
+    sourceGeometry,
     originalCastShadow,
     originalLayersMask,
     onSourceGeometryDispose
   };
   shadowCasterStates.set(mesh, state);
-  mesh.geometry.addEventListener("dispose", onSourceGeometryDispose);
+  sourceGeometry.addEventListener("dispose", onSourceGeometryDispose);
   return proxy;
 }
 
@@ -169,7 +170,7 @@ function releaseMmdTslShadowCaster(mesh: THREE.SkinnedMesh, restoreSource: boole
     return false;
   }
   shadowCasterStates.delete(mesh);
-  mesh.geometry.removeEventListener("dispose", state.onSourceGeometryDispose);
+  state.sourceGeometry.removeEventListener("dispose", state.onSourceGeometryDispose);
   state.proxy.parent?.remove(state.proxy);
   state.proxy.geometry.dispose();
   for (const material of normalizeMaterials(state.proxy.material)) {

@@ -8,12 +8,14 @@ import {
   createMmdTslShadowCaster,
   disposeMmdTslShadowCaster
 } from "../../../src/webgpu/shadow-caster.js";
+import { readMmdTslSubTextureShadowMask } from "../../../src/webgpu/subtexture-shadow.js";
 
 describe("TSL shadow caster", () => {
   it("keeps reference casters per source material so later morphs can change eligibility", () => {
     const geometry = createGeometry();
-    const a = createMaterial("opaque", true);
-    const b = createMaterial("opaque", true);
+    const texture = new THREE.Texture();
+    const a = createMaterial("alphaTest", true, texture);
+    const b = createMaterial("alphaTest", true, texture);
     const ground = createMaterial("opaque", true);
     ground.userData.mmdMaterial.flags = {groundShadow: true, selfShadowMap: false};
     a.opacity = 0.98;
@@ -30,6 +32,12 @@ describe("TSL shadow caster", () => {
     expect(mesh.castShadow).toBe(false);
     disposeMmdTslShadowCaster(mesh);
     expect(mesh.castShadow).toBe(true);
+
+    // A shared texture cannot merge slots whose edge alpha and opacity differ.
+    const cutoutProxy = createMmdTslShadowCaster(mesh, { referenceShadow: true });
+    expect((cutoutProxy?.material as THREE.Material[]).map(({ userData }) => userData.mmdReferenceShadowSource))
+      .toEqual([a, b]);
+    disposeMmdTslShadowCaster(mesh);
   });
 
   it("isolates mode 3 overrides per slot and uses the current position in the reference caster", () => {
@@ -52,7 +60,7 @@ describe("TSL shadow caster", () => {
     const casters = proxy.material as THREE.NodeMaterial[];
     const referenceCaster = casters.find(material => material.userData.mmdReferenceShadowSource === surfaces[0]);
     if (!referenceCaster) throw new Error("Expected the SubTexture reference slot");
-    expect(referenceCaster.maskShadowNode).toBe(surfaces[0].maskShadowNode);
+    expect(readMmdTslSubTextureShadowMask(referenceCaster)).toBe(surfaces[0].maskShadowNode);
     expect(proxy.geometry.getAttribute("uv1")).toBe(geometry.getAttribute("uv1"));
 
     const renderer = new THREE.WebGPURenderer({ canvas: { width: 1, height: 1 } as HTMLCanvasElement });
@@ -93,13 +101,31 @@ describe("TSL shadow caster", () => {
     expect(inspect(mesh, surfaces[2]).material).toBe(override);
 
     const key = first.material.customProgramCacheKey();
+    const initialVersion = first.material.version;
+    const surface = surfaces[0] as THREE.MeshToonNodeMaterial;
+    surface.alphaMap = new THREE.Texture();
+    const masked = inspect(mesh, surface);
+    expect(masked.material).toBe(first.material);
+    expect(masked.material.version).toBeGreaterThan(initialVersion);
+    expect(masked.material.customProgramCacheKey()).not.toBe(key);
+    expect(masked.fragment.match(/\btexture(?:Sample(?:Level)?|Load)\(/g)).toHaveLength(3);
+    expect(inspect(proxy, referenceCaster).fragment.match(/\btexture(?:Sample(?:Level)?|Load)\(/g)).toHaveLength(3);
+    surface.alphaMap = null;
+    const unmasked = inspect(mesh, surface);
+    expect(unmasked.fragment.match(/\btexture(?:Sample(?:Level)?|Load)\(/g)).toHaveLength(2);
+
+    const beforePositionKey = unmasked.material.customProgramCacheKey();
     surfaces[0].positionNode = TSL.positionLocal.add(TSL.vec3(0.125, 0, 0));
     const moved = inspect(mesh, surfaces[0]);
     expect(moved.material).toBe(first.material);
-    expect(moved.material.customProgramCacheKey()).not.toBe(key);
+    expect(moved.material.customProgramCacheKey()).not.toBe(beforePositionKey);
     expect(moved.vertex).toContain("0.125");
-    expect(inspect(proxy, referenceCaster).vertex).toContain("0.125");
+    const reference = inspect(proxy, referenceCaster);
+    expect(reference.vertex).toContain("0.125");
+    const disposeReference = vi.spyOn(reference.material, "dispose");
     const dispose = vi.spyOn(first.material, "dispose");
+    surface.dispose();
+    expect(disposeReference).toHaveBeenCalledOnce();
     override.dispose();
     expect(dispose).toHaveBeenCalledOnce();
     disposeMmdTslShadowCaster(mesh);

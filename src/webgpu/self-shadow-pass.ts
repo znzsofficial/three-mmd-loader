@@ -83,16 +83,15 @@ export function createMmdTslSelfShadowPass(
     mmdTslShadowMode: { value: number };
   }).mmdTslShadowMode;
 
-  const includeReceivers = renderer.shadowMap.type === THREE.VSMShadowMap;
   const referenceRenderObject: NonNullable<Parameters<THREE.WebGPURenderer["setRenderObjectFunction"]>[0]> =
     (object, scene, camera, geometry, material, group, lightsNode, clippingContext, passId) => {
       const source = material.userData.mmdReferenceShadowSource ?? material;
       if (!castsMmdReferenceShadow(source)) return;
-      if (!object.castShadow && !(includeReceivers && object.receiveShadow)) return;
+      if (!object.castShadow && !(renderer.shadowMap.type === THREE.VSMShadowMap && object.receiveShadow)) return;
       const override = scene.overrideMaterial;
-      // @ts-expect-error Common Renderer passes renderer/object to the WebGL-typed shadow hooks.
-      object.onBeforeShadow(renderer, object, camera, light.shadow.camera, geometry, override, group);
       try {
+        // @ts-expect-error Common Renderer passes renderer/object to the WebGL-typed shadow hooks.
+        object.onBeforeShadow(renderer, object, camera, light.shadow.camera, geometry, override, group);
         renderer.renderObject(object, scene, camera, geometry, material, group, lightsNode, clippingContext, passId);
       } finally {
         // The SubTexture draw can use a per-slot override with the same raw z/w output.
@@ -102,7 +101,7 @@ export function createMmdTslSelfShadowPass(
       }
     };
   const rendererState = { clearColor: new THREE.Color() } as THREE.RendererUtils.RendererAndSceneState;
-  const resetRendererAndSceneState = THREE.RendererUtils.resetRendererAndSceneState as unknown as (
+  const saveRendererAndSceneState = THREE.RendererUtils.saveRendererAndSceneState as unknown as (
     renderer: THREE.WebGPURenderer,
     scene: THREE.Scene,
     state: THREE.RendererUtils.RendererAndSceneState
@@ -120,10 +119,14 @@ export function createMmdTslSelfShadowPass(
 
   function restoreShadowRender(): void {
     if (!prepared) return;
-    prepared = false;
-    light.shadow.camera.layers.mask = originalLayerMask;
-    renderer.shadowMap.enabled = originalShadowMapEnabled;
-    restoreRendererAndSceneState(renderer, preparedScene, rendererState);
+    try {
+      light.shadow.camera.layers.mask = originalLayerMask;
+      renderer.shadowMap.enabled = originalShadowMapEnabled;
+      restoreRendererAndSceneState(renderer, preparedScene, rendererState);
+    } finally {
+      prepared = false;
+      if (disposed) disposeResources();
+    }
   }
 
   function prepareShadowRender(
@@ -159,12 +162,22 @@ export function createMmdTslSelfShadowPass(
     }
     currentLight.shadow.updateMatrices(currentLight);
 
-    resetRendererAndSceneState(currentRenderer, scene, rendererState);
+    saveRendererAndSceneState(currentRenderer, scene, rendererState);
     preparedScene = scene;
     prepared = true;
     try {
       currentRenderer.shadowMap.enabled = false;
       shadowCamera.layers.mask = 1 << MMD_SELF_SHADOW_LAYER;
+      currentRenderer.setMRT(null);
+      currentRenderer.autoClear = true;
+      // r187 exposes pass filters and per-attachment clears; a host render
+      // can turn them off, but the shadow texture still needs all caster draws.
+      const controls = currentRenderer as unknown as Record<string, unknown>;
+      for (const flag of ["autoClearColor", "autoClearDepth", "autoClearStencil", "opaque", "transparent"]) {
+        if (typeof controls[flag] === "boolean") controls[flag] = true;
+      }
+      scene.background = null;
+      scene.backgroundNode = null;
       scene.overrideMaterial = shadowMaterial;
       currentRenderer.setRenderTarget(renderTarget);
       currentRenderer.setClearColor(0xffffff, 1);
@@ -266,7 +279,8 @@ export function createMmdTslSelfShadowPass(
         return;
       }
       disposed = true;
-      disposeResources();
+      // compileAsync may still need its target while it builds the queued draws.
+      if (!prepared) disposeResources();
     }
   };
 }

@@ -4,6 +4,9 @@ import { mmdMaterialCastsShadow } from "./material-metadata.js";
 import { attachMmdSdefSkinning } from "./material-sdef.js";
 import { injectMmdSubTextureSample, materialHasTextureMap } from "./material-shader-hooks.js";
 
+type ShadowCaster = THREE.Material & { map?: THREE.Texture | null; alphaMap?: THREE.Texture | null };
+const installed = new WeakSet<THREE.SkinnedMesh>();
+
 export function createMmdShadowDepthMaterial(
   sourceMaterial: THREE.Material | undefined
 ): THREE.MeshDepthMaterial {
@@ -30,10 +33,12 @@ export function readMmdSubTexture(material: THREE.Material): THREE.Texture | und
 
 /** Three copies the current base map and cutoff onto custom overrides before the shadow hook. */
 export function enableMmdSubTextureShadows(mesh: THREE.SkinnedMesh, onlyMaterialIndex?: number): void {
+  if (installed.has(mesh)) return;
   const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
   const single = onlyMaterialIndex !== undefined ? materials[onlyMaterialIndex]
     : materials.length === 1 ? materials[0] : undefined;
   if (!(single ? readMmdSubTexture(single) : materials.some(readMmdSubTexture))) return;
+  installed.add(mesh);
 
   const depth = mesh.customDepthMaterial ??= createMmdShadowDepthMaterial(single);
   const distance = mesh.customDistanceMaterial ??= new THREE.MeshDistanceMaterial({
@@ -46,13 +51,14 @@ export function enableMmdSubTextureShadows(mesh: THREE.SkinnedMesh, onlyMaterial
   mesh.onBeforeShadow = function (...args) {
     before.apply(this, args);
     const group = args[6] as unknown as THREE.GeometryGroup | null;
-    const source = Array.isArray(mesh.material) ? mesh.material[group?.materialIndex ?? onlyMaterialIndex ?? 0] : mesh.material;
+    const materials = mesh.material;
+    const source = Array.isArray(materials) ? materials[group?.materialIndex ?? onlyMaterialIndex ?? 0] : materials;
     const bind = args[5] === depth ? bindDepth : args[5] === distance ? bindDistance : undefined;
-    bind?.(source, args[4].hasAttribute("uv1"), !single);
+    bind?.(source, args[4].hasAttribute("uv1"), onlyMaterialIndex === undefined && Array.isArray(materials) && materials.length > 1);
   };
 }
 
-export function attachMmdSubTextureShadowCoverage(caster: THREE.Material) {
+export function attachMmdSubTextureShadowCoverage(caster: ShadowCaster) {
   const map: THREE.IUniform<THREE.Texture | undefined> = { value: undefined };
   const transform = { value: new THREE.Matrix3() };
   const opacity = { value: 1 };
@@ -60,6 +66,9 @@ export function attachMmdSubTextureShadowCoverage(caster: THREE.Material) {
   let sample = false;
   let hasUv1 = false;
   let skip = false;
+  let baseMapChannel = caster.map?.channel;
+  let alphaMapChannel = caster.alphaMap?.channel;
+  let side = caster.side;
   const compile = caster.onBeforeCompile.bind(caster);
   const key = caster.customProgramCacheKey.bind(caster);
   caster.customProgramCacheKey = () => `${key()}-yw-mmd-shadow-${variant}`;
@@ -86,9 +95,9 @@ export function attachMmdSubTextureShadowCoverage(caster: THREE.Material) {
     skip = !!texture && !!flags && !mmdMaterialCastsShadow(flags);
     sample = !!texture && !skip;
     hasUv1 = uv1;
+    map.value = sample ? texture : undefined;
     if (texture && sample) {
       if (texture.matrixAutoUpdate) texture.updateMatrix();
-      map.value = texture;
       transform.value = texture.matrix;
       // Alpha zero with PMX caster flags still writes depth, but texture holes remain holes.
       opacity.value = !source.colorWrite && source.opacity === 0 ? 1 : source.opacity;
@@ -96,8 +105,16 @@ export function attachMmdSubTextureShadowCoverage(caster: THREE.Material) {
     // A grouped WebGL override otherwise reuses the last slot's uniforms
     // when two consecutive draws have the same shader and material identity.
     const next = `${skip ? "skip" : sample ? (uv1 ? "uv1" : "zeroUv") : "base"}${grouped ? `-${source.uuid}` : ""}`;
-    if (next !== variant) {
+    const nextBaseMapChannel = caster.map?.channel;
+    const nextAlphaMapChannel = caster.alphaMap?.channel;
+    // Three copies these fields without advancing the caster's version, even
+    // though they select the generated shader's defines and UV attributes.
+    if (next !== variant || baseMapChannel !== nextBaseMapChannel ||
+        alphaMapChannel !== nextAlphaMapChannel || side !== caster.side) {
       variant = next;
+      baseMapChannel = nextBaseMapChannel;
+      alphaMapChannel = nextAlphaMapChannel;
+      side = caster.side;
       caster.needsUpdate = true;
     }
   };
