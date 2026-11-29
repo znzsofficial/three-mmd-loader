@@ -242,11 +242,14 @@ describe("runtime hot path allocation guards", () => {
     const protocolSource = await readFile("src/worker/protocol.ts", "utf8");
     const applySource = await readFile("src/worker/applyPose.ts", "utf8");
     const endpointSource = await readFile("src/worker/endpoint.ts", "utf8");
+    const sharedSource = await readFile("src/worker/sharedPose.ts", "utf8");
     const hotPathBodies = [
       extractFunctionBody(protocolSource, "captureMmdRuntimePoseInto"),
       extractFunctionBody(protocolSource, "copyMmdRuntimePoseInto"),
       extractFunctionBody(applySource, "applyMmdRuntimePoseToMesh"),
-      extractMethodBody(endpointSource, "publishTick")
+      extractFunctionBody(sharedSource, "publishMmdRuntimeSharedPose"),
+      ...["publishPendingTicks", "postSharedPose", "postTransferablePose"]
+        .map((name) => extractMethodBody(endpointSource, name))
     ];
     const forbiddenPatterns: Array<readonly [string, RegExp]> = [
       ["new Float32Array", /new\s+Float32Array\s*\(/],

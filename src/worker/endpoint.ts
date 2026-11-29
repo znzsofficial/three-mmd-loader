@@ -9,6 +9,7 @@ import { MmdRuntimeTransferablePosePool } from "./transferablePool.js";
 import {
   acquireMmdRuntimeSharedPoseWriteSlot,
   publishMmdRuntimeSharedPose,
+  resetMmdRuntimeSharedPoseSlot,
   type MmdRuntimeSharedPoseSlot
 } from "./sharedPose.js";
 import {
@@ -17,8 +18,7 @@ import {
 } from "./externalPhysics.js";
 import type { MmdPhysicsBackend } from "../physics/index.js";
 
-const maxPreReadyCommands = 32;
-const maxPendingSettledTicks = 32;
+const maxQueuedOrderedCommands = 32;
 type ReadyCommand = Exclude<MmdRuntimeWorkerCommand, { readonly type: "init" }>;
 type TickCommand = Extract<MmdRuntimeWorkerCommand, { readonly type: "tick" }>;
 
@@ -34,7 +34,8 @@ export class MmdRuntimeWorkerEndpoint {
   private readonly createExternalPhysicsBackend: NonNullable<
     MmdRuntimeWorkerEndpointOptions["createExternalPhysicsBackend"]
   >;
-  private readonly preReadyCommands: ReadyCommand[] = [];
+  private preReadyCommands: ReadyCommand[] = [];
+  private readonly pendingTicks: TickCommand[] = [];
   private readonly poseEvent: Extract<MmdRuntimeWorkerEvent, { readonly type: "pose" }> = {
     type: "pose",
     pose: undefined as unknown as MmdRuntimePoseBuffer
@@ -49,10 +50,7 @@ export class MmdRuntimeWorkerEndpoint {
   private sharedPoseEvents: readonly Extract<MmdRuntimeWorkerEvent, { readonly type: "sharedPose" }>[] = [];
   private host: MmdRuntimeWorkerHost | undefined;
   private pool: MmdRuntimeTransferablePosePool | undefined;
-  private preReadyTick: TickCommand | undefined;
-  private pendingTick: TickCommand | undefined;
-  private readonly pendingSettledTicks: TickCommand[] = [];
-  private pendingSettledTickIndex = 0;
+  private coalescePreviews = false;
   private disposed = false;
   private initializing = false;
   private ownedPhysicsBackend: MmdPhysicsBackend | undefined;
@@ -81,6 +79,11 @@ export class MmdRuntimeWorkerEndpoint {
       }
       this.handleReadyCommand(command);
     } catch (error) {
+      if (this.initializing && !this.host) {
+        // The dispatcher removes this endpoint on a pre-ready error. Retire its pending backend too.
+        this.disposed = true;
+        this.preReadyCommands.length = 0;
+      }
       this.port.postMessage({
         type: "error",
         message: error instanceof Error ? error.message : String(error)
@@ -92,6 +95,7 @@ export class MmdRuntimeWorkerEndpoint {
     if (this.host || this.initializing) {
       throw new Error("MMD runtime worker endpoint is already initialized");
     }
+    this.coalescePreviews = (command.runtimeOptions?.physics ?? "none") === "none";
     if (command.runtimeOptions?.physics === "external") {
       if (!command.externalPhysics) {
         throw new Error("External MMD physics worker configuration is required");
@@ -131,8 +135,9 @@ export class MmdRuntimeWorkerEndpoint {
       this.host = undefined;
       this.pool = undefined;
       this.preReadyCommands.length = 0;
-      this.preReadyTick = undefined;
-      this.clearPendingSettledTicks();
+      this.pendingTicks.length = 0;
+      this.sharedPoseSlots = undefined;
+      this.sharedPoseEvents = [];
       if (!this.disposed) {
         this.port.postMessage({
           type: "error",
@@ -169,18 +174,11 @@ export class MmdRuntimeWorkerEndpoint {
         slot
       }));
     }
+    const preReadyCommands = this.preReadyCommands;
+    this.preReadyCommands = [];
     this.port.postMessage({ type: "ready", epoch: this.host.epoch() });
-    for (let index = 0; index < this.preReadyCommands.length; index += 1) {
-      const queued = this.preReadyCommands[index];
-      if (queued) {
-        this.handleReadyCommand(queued);
-      }
-    }
-    this.preReadyCommands.length = 0;
-    const preReadyTick = this.preReadyTick;
-    this.preReadyTick = undefined;
-    if (preReadyTick) {
-      this.handleReadyCommand(preReadyTick);
+    for (const queued of preReadyCommands) {
+      this.handleReadyCommand(queued);
     }
   }
 
@@ -191,21 +189,32 @@ export class MmdRuntimeWorkerEndpoint {
     }
     if (command.type === "tick") {
       this.assertRequestId(command.requestId);
-      if (command.requestId !== undefined) {
-        this.queuePreReadyCommand(command);
-        return;
-      }
-      this.preReadyTick = command;
-      return;
+    } else if ("epoch" in command) {
+      // Replay timeline changes in order, but never start evaluations superseded during startup.
+      this.preReadyCommands = this.preReadyCommands.filter((queued) => queued.type !== "tick");
     }
-    this.queuePreReadyCommand(command);
+    this.enqueueCommand(this.preReadyCommands, command, "MMD runtime worker ready queue overflow");
   }
 
-  private queuePreReadyCommand(command: ReadyCommand): void {
-    if (this.preReadyCommands.length >= maxPreReadyCommands) {
-      throw new Error("MMD runtime worker ready queue overflow");
+  private enqueueCommand<T extends ReadyCommand>(queue: T[], command: T, overflowMessage: string): void {
+    if (command.type === "tick" && this.isPreview(command)) {
+      const last = queue.at(-1);
+      if (last?.type === "tick" && this.isPreview(last) && last.epoch === command.epoch) {
+        queue[queue.length - 1] = command;
+        return;
+      }
+    } else if (
+      queue.length >= maxQueuedOrderedCommands &&
+      queue.filter((queued) => queued.type !== "tick" || !this.isPreview(queued)).length >= maxQueuedOrderedCommands
+    ) {
+      throw new Error(overflowMessage);
     }
-    this.preReadyCommands.push(command);
+    queue.push(command);
+  }
+
+  private isPreview(command: TickCommand): boolean {
+    // Even physics:false can reset a physics-enabled runtime and change its next step.
+    return this.coalescePreviews && command.requestId === undefined;
   }
 
   private handleReadyCommand(command: ReadyCommand): void {
@@ -214,177 +223,108 @@ export class MmdRuntimeWorkerEndpoint {
     if (!host || !pool) {
       return;
     }
+    if ("epoch" in command && command.type !== "tick") {
+      // A timeline command supersedes every tick still waiting in the old epoch.
+      this.pendingTicks.length = 0;
+    }
     switch (command.type) {
       case "setAnimation":
         host.setAnimation(command.animation);
-        this.assertEpoch(command.epoch);
-        this.discardStalePendingTicks(command.epoch);
         break;
       case "seek":
         host.seek(command.seconds);
-        this.assertEpoch(command.epoch);
-        this.discardStalePendingTicks(command.epoch);
         break;
       case "resetPose":
         host.resetPose();
-        this.assertEpoch(command.epoch);
-        this.discardStalePendingTicks(command.epoch);
         break;
       case "clearAnimation":
         host.clearAnimation();
-        this.assertEpoch(command.epoch);
-        this.discardStalePendingTicks(command.epoch);
         break;
       case "tick":
         this.assertRequestId(command.requestId);
         if (command.epoch !== host.epoch()) {
-          break;
+          return;
         }
-        if (!this.publishTick(command)) {
-          if (command.requestId === undefined) {
-            this.pendingTick = command;
-          } else {
-            this.queueSettledTick(command);
-          }
+        if (this.pendingTicks.length >= maxQueuedOrderedCommands) {
+          // A reader can free an SAB slot before its sharedRelease message arrives.
+          this.publishPendingTicks();
         }
-        break;
+        this.enqueueCommand(this.pendingTicks, command, "MMD runtime worker ordered tick queue overflow");
+        this.publishPendingTicks();
+        return;
       case "recycle":
-        if (pool.release(command.pose)) {
-          this.publishPendingTick();
+        if (!this.sharedPoseSlots && pool.release(command.pose)) {
+          this.publishPendingTicks();
         }
-        break;
+        return;
       case "sharedRelease":
-        this.publishPendingTick();
-        break;
+        this.publishPendingTicks();
+        return;
       case "dispose":
         this.dispose();
-        break;
+        return;
+    }
+    this.assertEpoch(command.epoch);
+  }
+
+  private publishPendingTicks(): void {
+    const host = this.host;
+    const pool = this.pool;
+    if (!host || !pool) {
+      return;
+    }
+    const sharedPoseSlots = this.sharedPoseSlots;
+    while (this.pendingTicks[0]) {
+      const command = this.pendingTicks[0];
+      const target = sharedPoseSlots
+        ? acquireMmdRuntimeSharedPoseWriteSlot(sharedPoseSlots)
+        : pool.acquire();
+      if (!target) {
+        return;
+      }
+      this.pendingTicks.shift();
+      try {
+        const pose = host.evaluate(command.seconds, command.options);
+        if ("control" in target) {
+          this.postSharedPose(target, pose, command.requestId);
+        } else {
+          this.postTransferablePose(copyMmdRuntimePoseInto(pose, target), command.requestId);
+        }
+      } catch (error) {
+        // The pose was not sent; make its output capacity available again without retrying the tick.
+        if ("control" in target) {
+          resetMmdRuntimeSharedPoseSlot(target);
+        } else {
+          pool.release(target);
+        }
+        throw error;
+      }
     }
   }
 
-  private publishTick(
-    command: TickCommand
-  ): boolean {
-    const host = this.host;
-    const pool = this.pool;
-    const sharedPoseSlots = this.sharedPoseSlots;
-    if (host && sharedPoseSlots) {
-      const target = acquireMmdRuntimeSharedPoseWriteSlot(sharedPoseSlots);
-      if (!target) {
-        return false;
-      }
-      const pose = host.evaluate(command.seconds, command.options);
-      publishMmdRuntimeSharedPose(target, pose);
-      const slot = sharedPoseSlots.indexOf(target);
-      const event = this.sharedPoseEvents[slot];
-      if (!event) {
-        throw new Error(`MMD runtime shared pose slot index is invalid: ${slot}`);
-      }
-      this.port.postMessage(command.requestId === undefined
-        ? event
-        : { type: "sharedPose", slot, requestId: command.requestId });
-      return true;
+  private postSharedPose(
+    target: MmdRuntimeSharedPoseSlot,
+    pose: MmdRuntimePoseBuffer,
+    requestId: number | undefined
+  ): void {
+    const slot = this.sharedPoseSlots?.indexOf(target) ?? -1;
+    const event = this.sharedPoseEvents[slot];
+    if (!event) {
+      throw new Error(`MMD runtime shared pose slot index is invalid: ${slot}`);
     }
-    const target = pool?.acquire();
-    if (!host || !target) {
-      return false;
-    }
-    const pose = copyMmdRuntimePoseInto(
-      host.evaluate(command.seconds, command.options),
-      target
-    );
-    const event = command.requestId === undefined ? this.poseEvent : this.settledPoseEvent;
+    publishMmdRuntimeSharedPose(target, pose);
+    this.port.postMessage(requestId === undefined ? event : { type: "sharedPose", slot, requestId });
+  }
+
+  private postTransferablePose(pose: MmdRuntimePoseBuffer, requestId: number | undefined): void {
+    const event = requestId === undefined ? this.poseEvent : this.settledPoseEvent;
     (event as { pose: MmdRuntimePoseBuffer }).pose = pose;
-    if (command.requestId !== undefined) {
-      (this.settledPoseEvent as { requestId: number }).requestId = command.requestId;
+    if (requestId !== undefined) {
+      (this.settledPoseEvent as { requestId: number }).requestId = requestId;
     }
     this.poseTransferList[0] = pose.worldMatricesColumnMajor.buffer;
     this.poseTransferList[1] = pose.morphWeights.buffer;
     this.port.postMessage(event, this.poseTransferList);
-    return true;
-  }
-
-  private publishPendingTick(): void {
-    while (this.pendingSettledTickIndex < this.pendingSettledTicks.length) {
-      const settled = this.pendingSettledTicks[this.pendingSettledTickIndex];
-      if (!settled) {
-        this.pendingSettledTickIndex += 1;
-        continue;
-      }
-      if (settled.epoch !== this.host?.epoch()) {
-        this.pendingSettledTickIndex += 1;
-        continue;
-      }
-      if (!this.publishTick(settled)) {
-        return;
-      }
-      this.pendingSettledTickIndex += 1;
-      this.compactSettledTicksIfExhausted();
-      return;
-    }
-    this.compactSettledTicksIfExhausted();
-    const pending = this.pendingTick;
-    if (!pending) {
-      return;
-    }
-    this.pendingTick = undefined;
-    if (pending.epoch !== this.host?.epoch()) {
-      return;
-    }
-    if (!this.publishTick(pending)) {
-      this.pendingTick = pending;
-    }
-  }
-
-  private queueSettledTick(command: TickCommand): void {
-    if (this.pendingSettledTicks.length - this.pendingSettledTickIndex >= maxPendingSettledTicks) {
-      throw new Error("MMD runtime worker settled queue overflow");
-    }
-    this.pendingSettledTicks.push(command);
-  }
-
-  private discardStalePendingTicks(epoch: number): void {
-    if (this.pendingTick?.epoch !== epoch) {
-      this.pendingTick = undefined;
-    }
-    let writeIndex = 0;
-    for (let index = this.pendingSettledTickIndex; index < this.pendingSettledTicks.length; index += 1) {
-      const command = this.pendingSettledTicks[index];
-      if (command?.epoch === epoch) {
-        this.pendingSettledTicks[writeIndex] = command;
-        writeIndex += 1;
-      }
-    }
-    this.pendingSettledTicks.length = writeIndex;
-    this.pendingSettledTickIndex = 0;
-  }
-
-  private compactSettledTicksIfExhausted(): void {
-    if (this.pendingSettledTickIndex === 0) {
-      return;
-    }
-    if (this.pendingSettledTickIndex >= this.pendingSettledTicks.length) {
-      this.clearPendingSettledTicks();
-      return;
-    }
-    if (this.pendingSettledTickIndex < maxPendingSettledTicks) {
-      return;
-    }
-    let writeIndex = 0;
-    for (let index = this.pendingSettledTickIndex; index < this.pendingSettledTicks.length; index += 1) {
-      const command = this.pendingSettledTicks[index];
-      if (command) {
-        this.pendingSettledTicks[writeIndex] = command;
-        writeIndex += 1;
-      }
-    }
-    this.pendingSettledTicks.length = writeIndex;
-    this.pendingSettledTickIndex = 0;
-  }
-
-  private clearPendingSettledTicks(): void {
-    this.pendingSettledTicks.length = 0;
-    this.pendingSettledTickIndex = 0;
   }
 
   private assertRequestId(requestId: number | undefined): void {
@@ -403,10 +343,8 @@ export class MmdRuntimeWorkerEndpoint {
 
   private dispose(): void {
     this.disposed = true;
-    this.pendingTick = undefined;
     this.preReadyCommands.length = 0;
-    this.preReadyTick = undefined;
-    this.clearPendingSettledTicks();
+    this.pendingTicks.length = 0;
     this.host?.dispose();
     this.host = undefined;
     this.pool = undefined;

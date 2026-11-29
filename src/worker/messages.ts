@@ -20,7 +20,7 @@ export type MmdRuntimeWorkerCommand =
       readonly epoch: number;
       readonly seconds: number;
       readonly options?: MmdRuntimeEvaluateOptions;
-      /** Present only for settled evaluations that must not be coalesced. */
+      /** Identifies an exact result. Ticks on a physics-enabled runtime are ordered even without an id. */
       readonly requestId?: number;
     }
   | { readonly type: "seek"; readonly epoch: number; readonly seconds: number }

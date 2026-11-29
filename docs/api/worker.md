@@ -34,9 +34,11 @@ await model.updateAsync(0);
 
 通常のレンダーループでは`model.update(seconds)`を使います。Workerの応答は非同期なので、呼び出し時点で要求時刻のポーズが届いているとは限りません。
 
-スクリーンショットや動画書き出しでは、`await model.updateAsync(seconds)`で指定時刻の適用完了を待ってから描画してください。厳密なフレーム取得は順番に実行し、同じモデルへ並行して要求しない構成にします。
+`runtimeOptions.physics`が`"none"`（既定）の場合、結果バッファの空きを待っている連続した`update()`は、その区間の最新の要求にまとめられます。`updateAsync()`は厳密な評価として要求順に処理され、前後の`update()`が一つにまとめられることはありません。
 
-`updateAsync(seconds, { signal })`を中断すると、その要求の応答はモデルに適用されません。Workerが既に進めた物理ステップは巻き戻らないため、別のランタイムへ切り替える場合は目的の時刻から再評価してください。
+スクリーンショットや動画書き出しでは、`await model.updateAsync(seconds)`で指定時刻の適用完了を待ってから描画してください。後続の要求も順に適用されるので、特定のフレームを描画する場合は描画後に次の更新を送ってください。
+
+`updateAsync(seconds, { signal })`を中断すると（`AbortSignal.timeout()`を含む）、その要求の応答はモデルに適用されません。送信済みの要求はWorkerで実行される場合があります。シークやアニメーションの変更では以前の世代の待機中の要求を破棄します。実行済みの物理ステップは巻き戻りません。
 
 ## 配信と物理
 
@@ -49,6 +51,10 @@ WorkerはHTML側のimport mapを引き継ぎません。配布済みの`dist`を
 共有メモリは`sharedMemory: "auto"`が既定です。利用条件がそろわなければ転送バッファを使います。共有メモリを必須にする場合だけ`"required"`を選び、ブラウザーの`crossOriginIsolated`が有効になっているかを確かめてください。
 
 Worker内でBulletを使う場合は、`runtimeOptions`に`{ physics: "external" }`を、`externalPhysics`に`{ kind: "custom-bullet-mmd" }`を設定します。必要に応じて`moduleUrl`と`wasmUrl`も指定してください。メインスレッドで作ったバックエンドのオブジェクトをWorkerへ渡す方式ではありません。
+
+`"external"`と`"stateful-spring"`では、転送バッファと共有メモリのどちらでも、物理状態を保つために`update()`も`updateAsync()`も要求順に評価されます。個々の`{ physics: false }`も物理状態をリセットしうるため、まとめられません。物理を使う場合は`updateAsync()`を待って次の更新を送ると、評価速度に合わせられます。待機中の厳密評価や物理更新が上限に達すると、Workerはエラーを返します。
+
+この経路では物理時間がアニメーション時刻に従います。独立した物理デルタ、ステップごとの外部コライダーや接触結果は現在のWorker APIには含まれません。
 
 モデルを`disposeMmdModel()`で破棄した後、ファクトリーも不要なら`runtimeFactory.dispose()`で所有するプールを解放します。外部から渡したプールは呼び出し側で破棄します。詳しくは[パフォーマンスと破棄](/guides/performance-and-disposal)を参照してください。
 

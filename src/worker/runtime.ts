@@ -68,8 +68,9 @@ const emptyDebugState = {
 
 /**
  * Main-thread proxy for one logical runtime worker. Worker messages are
- * asynchronous by design: tick returns the last published frame while the
- * worker evaluates the newest absolute time, and pose age reports the lag.
+ * asynchronous by design: tick returns the last published frame. The worker can
+ * coalesce pose-only previews, and evaluates physics ticks in submission order.
+ * Pose age reports the lag.
  */
 export class WorkerMmdRuntime implements MmdRuntime {
   private readonly mesh: ThreeMmdRuntimeFactoryContext["mesh"];
@@ -294,7 +295,7 @@ export class WorkerMmdRuntime implements MmdRuntime {
     this.tickCommand.seconds = seconds;
     this.workerEvaluateOptions.physics = options?.physics;
     this.workerEvaluateOptions.ik = options?.ik;
-    this.workerEvaluateOptions.morphOverrides = options?.morphOverrides;
+    this.workerEvaluateOptions.morphOverrides = snapshotSharedMorphOverrides(options?.morphOverrides);
     this.tickCommand.options = this.workerEvaluateOptions;
     this.post(this.tickCommand as MmdRuntimeWorkerCommand);
     return this.frameStateScratch;
@@ -340,7 +341,7 @@ export class WorkerMmdRuntime implements MmdRuntime {
         options: {
           physics: options?.physics,
           ik: options?.ik,
-          morphOverrides: options?.morphOverrides
+          morphOverrides: snapshotSharedMorphOverrides(options?.morphOverrides)
         },
         requestId
       });
@@ -743,6 +744,14 @@ interface MutableEvaluateOptions {
 
 interface MutableFallbackTickOptions extends MutableEvaluateOptions {
   mesh: THREE.Object3D;
+}
+
+function snapshotSharedMorphOverrides(overrides: MmdRuntimeEvaluateOptions["morphOverrides"]): typeof overrides {
+  // postMessage snapshots ordinary buffers but shares SAB storage with the sender.
+  if (overrides && (!(overrides.indices.buffer instanceof ArrayBuffer) || !(overrides.weights.buffer instanceof ArrayBuffer))) {
+    return { indices: new Uint32Array(overrides.indices), weights: new Float32Array(overrides.weights) };
+  }
+  return overrides;
 }
 
 function restoreBoneLocalPose(bones: readonly THREE.Bone[], pose: readonly BoneLocalPose[]): void {

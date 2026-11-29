@@ -106,6 +106,33 @@ describe("WorkerMmdRuntime", () => {
     runtime.dispose();
   });
 
+  it("snapshots shared morph inputs for each submitted tick", async () => {
+    const transport = new ManualWorker();
+    const factory = createWorkerMmdRuntimeFactory({ workerFactory: () => transport });
+    const model = await new ThreeMmdLoader({ runtimeFactory: factory }).loadModel(
+      await readFile(resolve("test/fixtures/test_1bone_cube.pmx"))
+    );
+    const morphOverrides = {
+      indices: new Uint32Array(new SharedArrayBuffer(4)),
+      weights: new Float32Array(new SharedArrayBuffer(4))
+    };
+    morphOverrides.weights[0] = 0.25;
+    model.update(0.25, { morphOverrides });
+    morphOverrides.weights[0] = 0.5;
+    const pending = model.updateAsync(0.5, { morphOverrides });
+    morphOverrides.indices[0] = 1;
+    morphOverrides.weights[0] = 0.75;
+
+    const inputs = transport.commands.flatMap((command) => {
+      const overrides = command.type === "tick" ? command.options?.morphOverrides : undefined;
+      return overrides ? [[overrides.indices[0], overrides.weights[0]]] : [];
+    });
+    expect(inputs).toEqual([[0, 0.25], [0, 0.5]]);
+    (model.runtime as WorkerMmdRuntime).dispose();
+    await expect(pending).rejects.toThrow("disposed");
+    factory.dispose();
+  });
+
   it.each(["disabled", "required"] as const)(
     "returns an aborted pose without applying it or invalidating another request (%s shared memory)",
     async (sharedMemory) => {
