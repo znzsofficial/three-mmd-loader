@@ -231,10 +231,13 @@ export class MmdAnimRuntime implements MmdRuntime {
       if (!this.physicsDisabled) {
         this.resetPhysicsState();
       }
+      if (poseEvaluated) this.externalPhysicsStepper.invalidateKinematicTargets();
       this.physicsDisabled = true;
     } else {
       const mesh = this.mesh;
-      if (mesh && this.externalPhysicsStepper.step(mesh, this.state, previousSeconds, emptyBonePhysicsToggles)) {
+      if (mesh && this.externalPhysicsStepper.step(
+        mesh, this.state, previousSeconds, emptyBonePhysicsToggles, poseEvaluated
+      )) {
         mesh.skeleton.update();
       }
       this.physicsDisabled = false;
@@ -406,6 +409,7 @@ export class MmdAnimRuntime implements MmdRuntime {
     this._restPoseDirty = false;
     this.copyWasmOutput();
     this.syncBoundMesh();
+    this.externalPhysicsStepper.invalidateKinematicTargets();
   }
 
   clearAnimation(): void {

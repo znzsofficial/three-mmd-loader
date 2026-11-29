@@ -132,10 +132,12 @@ export class DefaultMmdRuntime implements MmdRuntime {
     const defer = this.coalescePhysicsWorldUpdates && options?.physics !== false &&
       this.externalPhysicsStepper.activeBackend !== undefined;
     writeFrameState(this.state, seconds, this.frameRate);
+    let poseSampled = false;
     if (this.mesh && (this.mmdAnimation || options?.morphOverrides || this.hadMorphOverrides)) {
       this.applyCurrentMmdAnimation(this.state.frame, options?.morphOverrides);
       this.ikEnableState.update(this.mmdAnimation?.propertyFrames, this.state.frame, this.mesh.skeleton.bones);
       if (!defer) this.captureDebugStage("vmdInterpolation");
+      poseSampled = true;
     }
     this.hadMorphOverrides = (options?.morphOverrides?.indices.length ?? 0) > 0;
     this.applyCurrentAppendTransforms();
@@ -148,11 +150,12 @@ export class DefaultMmdRuntime implements MmdRuntime {
       if (!this.physicsDisabled) {
         this.resetPhysicsState();
       }
+      if (poseSampled) this.externalPhysicsStepper.invalidateKinematicTargets();
       this.physicsDisabled = true;
     } else {
       this.stepStatefulSpringPhysics();
       this.externalPhysicsStepper.step(
-        this.mesh, this.state, previousSeconds, this.bonePhysicsToggles, started, this.onPhysicsPoseWork
+        this.mesh, this.state, previousSeconds, this.bonePhysicsToggles, poseSampled, started, this.onPhysicsPoseWork
       );
       this.physicsDisabled = false;
     }
@@ -201,6 +204,7 @@ export class DefaultMmdRuntime implements MmdRuntime {
   resetPose(): void {
     this.restoreRestTransforms();
     this.syncPreAppendTransformsToCurrentPose();
+    this.externalPhysicsStepper.invalidateKinematicTargets();
   }
 
   clearAnimation(): void {

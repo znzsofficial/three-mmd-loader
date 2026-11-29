@@ -1,7 +1,8 @@
-import type * as THREE from "three";
+import * as THREE from "three";
 import type { MmdPhysicsBackend, MmdPhysicsStepContext } from "../physics/index.js";
+import { writeMmdMatrixInto } from "./defaultPhysics.js";
 import { ensureFloat32ArrayLength, prepareQuaternionScratchArray, prepareVector3ScratchArray, writeQuaternionToBuffer } from "./math.js";
-import type { MmdFrameState } from "./types.js";
+import type { MmdFrameState, RuntimeExternalPhysicsData } from "./types.js";
 
 function createPhysicsResetContext(
   state: MmdFrameState
@@ -17,6 +18,7 @@ interface PrePhysicsScratch {
   preTranslations: Float32Array;
   preRotations: Float32Array;
   preWorldMatricesColumnMajor: Float32Array;
+  modelSpace: boolean;
   readonly composeWorldPositions: THREE.Vector3[];
   readonly composeWorldRotations: THREE.Quaternion[];
   readonly composeMatrix: THREE.Matrix4;
@@ -30,6 +32,68 @@ interface PrePhysicsScratch {
 
 function transformsAfterPhysics(bone: NonNullable<MmdPhysicsStepContext["skeleton"]>["bones"][number]): boolean {
   return bone.transformAfterPhysics === true;
+}
+
+// The loader has already evaluated this animation sample, including its late
+// bones, but Bullet has not stepped. Give that sample to Type 0 followers only;
+// Type 1/2 still use the existing before-physics pose for seed and writeback.
+export class AfterPhysicsKinematicTargets {
+  readonly matrices: (Float32Array | undefined)[] = [];
+  private readonly bindings: { boneIndex: number; rootIndex: number; matrix: Float32Array }[] = [];
+  private readonly matrix = new THREE.Matrix4();
+  private readonly parentInverse = new THREE.Matrix4();
+  private sampled = false;
+
+  static forModel(data: RuntimeExternalPhysicsData): AfterPhysicsKinematicTargets | undefined {
+    const bones = data.skeleton.bones;
+    if (!bones.some(transformsAfterPhysics)) return undefined;
+
+    const targets = new AfterPhysicsKinematicTargets();
+    for (const body of data.rigidBodies) {
+      const boneIndex = body.boneIndex;
+      if (body.motionType !== "static" || boneIndex === undefined || !bones[boneIndex] ||
+          targets.matrices[boneIndex]) continue;
+
+      let rootIndex = boneIndex;
+      let affected = false;
+      for (let depth = 0; depth < bones.length; depth += 1) {
+        const bone = bones[rootIndex];
+        affected ||= transformsAfterPhysics(bone);
+        const parentIndex = bone.parentIndex ?? -1;
+        if (!bones[parentIndex]) break;
+        rootIndex = parentIndex;
+      }
+      if (affected) {
+        const matrix = new Float32Array(16);
+        targets.matrices[boneIndex] = matrix;
+        targets.bindings.push({ boneIndex, rootIndex, matrix });
+      }
+    }
+    return targets.bindings.length > 0 ? targets : undefined;
+  }
+
+  invalidate(): void {
+    this.sampled = false;
+  }
+
+  sample(mesh: THREE.SkinnedMesh, poseSampled: boolean, modelSpace: boolean): void {
+    // A held/rest pose may skip animation sampling. Keep its last animation
+    // target; the mesh can already contain the prior step's dynamic writeback.
+    if (this.sampled && !poseSampled) return;
+
+    const bones = mesh.skeleton.bones;
+    for (const { boneIndex, rootIndex, matrix } of this.bindings) {
+      const world = this.matrix.copy(bones[boneIndex].matrixWorld);
+      const parent = bones[rootIndex].parent;
+      if (modelSpace && parent) {
+        // The late-bone rest projection also starts at the skeleton root.
+        // Keep both inputs in the same space, independent of mesh placement.
+        world.premultiply(this.parentInverse.copy(parent.matrixWorld).invert());
+      }
+      writeMmdMatrixInto(world, matrix, 0);
+    }
+    this.sampled = true;
+  }
 }
 
 const identityRotation = [0, 0, 0, 1] as const;
@@ -72,9 +136,10 @@ function createPrePhysicsInputBuffersIfNeeded(
     fallbackWorldMatricesColumnMajor.length
   );
   scratch.preWorldMatricesColumnMajor = preWorldMatricesColumnMajor;
-  if (!composeMmdWorldMatricesFromLocalBuffers(
+  scratch.modelSpace = composeMmdWorldMatricesFromLocalBuffers(
     skeleton, preTranslations, preRotations, preWorldMatricesColumnMajor, scratch
-  )) {
+  ) !== undefined;
+  if (!scratch.modelSpace) {
     preWorldMatricesColumnMajor.set(fallbackWorldMatricesColumnMajor);
   }
   return scratch;

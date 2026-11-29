@@ -49,7 +49,7 @@ export class HostRigPhysics {
     this.context = {
       seconds: 0, deltaSeconds: 0, frame: 0, frameRate: 30, seeking: true,
       skeleton: data.skeleton, rigidBodies: data.rigidBodies, joints: data.joints,
-      inputTranslations: this.translations, inputRotations: this.rotations,
+      inputTranslations: this.translations, inputRotations: this.rotations, inputWorldMatrixSpace: "model",
       output: { updatedBoneIndices: this.indices }
     };
   }

@@ -123,6 +123,26 @@ const REST_POSE_CASES = {
     ],
     watchBone: "腰"
   },
+  "after-physics-type0-contact": {
+    englishName: "AfterPhysicsType0Contact",
+    comment: "Late and ordinary PMX Type 0 rigid bodies, with a free contact probe and isolated Type 1/2 controls.",
+    bones: [
+      bone("follower", "follower", [0, 0, 0], -1, { flags: BASE_BONE_FLAGS | 0x1000 }),
+      bone("probe", "probe", [0, 1.86, 0], -1),
+      bone("control", "control", [4, 0, 0], -1),
+      bone("type1", "type1", [12, 2.3, 0], 0, { flags: BASE_BONE_FLAGS | 0x1000 }),
+      bone("type2", "type2", [-12, 2.3, 0], 0, { flags: BASE_BONE_FLAGS | 0x1000 }),
+      bone("late_child", "late_child", [8, 0, 0], 3)
+    ],
+    rigidBodies: [
+      rigidBody("follower", "follower", { boneIndex: 0, mode: 0, position: [0, 0.45, 0] }),
+      rigidBody("probe", "probe", { boneIndex: 1, mode: 1, position: [0, 1.86, 0] }),
+      rigidBody("control", "control", { boneIndex: 2, mode: 0, position: [4, 0.45, 0] }),
+      rigidBody("late_child", "late_child", { boneIndex: 5, mode: 0, position: [8, 0.45, 0] }),
+      rigidBody("type1", "type1", { boneIndex: 3, mode: 1, position: [12, 2.3, 0] }),
+      rigidBody("type2", "type2", { boneIndex: 4, mode: 2, position: [-12, 2.3, 0] })
+    ].map(body => ({ ...body, size: [0.18, 0, 0] }))
+  },
   "physics-handoff-ascii": {
     englishName: "PhysicsHandoffAscii",
     comment: "ASCII fixture with one dynamic rigid body for runtime physics handoff parity.",

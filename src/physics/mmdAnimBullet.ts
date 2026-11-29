@@ -145,18 +145,19 @@ class MmdAnimBulletPhysicsBackendImpl implements MmdAnimBulletPhysicsBackend {
       return { simulated: false, diagnostics: [{ level: "error", code: "PHYSICS_BACKEND_MODEL_UPLOAD_FAILED", message: "Failed to upload MMD model to mmd-anim Bullet." }] };
     }
     const inputWorld = context.inputWorldMatricesColumnMajor;
+    const kinematicWorld = context.inputKinematicBoneWorldMatrices;
     const toggles = context.bonePhysicsToggles;
     const seedOnly = this.pendingReset || context.seeking === true;
     if (inputWorld && !this.pendingReset && context.seeking !== true) {
       // Dynamic-with-bone bodies are seeded on reset and remain solver-owned
       // during forward steps. Reinjecting their animated pose teleports a
       // constrained hair chain and makes the tail explode after a few frames.
-      this.feedBodies(inputWorld, toggles, false, false);
+      this.feedBodies(inputWorld, kinematicWorld, toggles, false);
     }
     let nativeAt = 0;
     if (seedOnly) {
       this.module._mmd_anim_bullet_world_reset(this.world);
-      if (inputWorld) this.feedBodies(inputWorld, undefined, true, true);
+      if (inputWorld) this.feedBodies(inputWorld, kinematicWorld, undefined, true);
       // Reset/seek is a seed-only operation. Advancing Bullet here changes the
       // animation pose at frame 0 before the first forward physics tick.
       this.module._mmd_anim_bullet_world_settle_to_current(this.world);
@@ -377,9 +378,9 @@ class MmdAnimBulletPhysicsBackendImpl implements MmdAnimBulletPhysicsBackend {
 
   private feedBodies(
     input: MmdPhysicsNumericBuffer,
+    kinematicWorld: MmdPhysicsStepContext["inputKinematicBoneWorldMatrices"],
     toggles: readonly boolean[] | Uint8Array | undefined,
-    includeDynamic: boolean,
-    includeDynamicWithBone: boolean
+    seed: boolean
   ): void {
     const heap = this.module.HEAPF32;
     if (!heap) return;
@@ -388,15 +389,14 @@ class MmdAnimBulletPhysicsBackendImpl implements MmdAnimBulletPhysicsBackend {
       const boneIndex = this.bodyBoneIndices[i] ?? -1;
       if (boneIndex < 0) continue;
       const physicsEnabled = toggles === undefined || toggles[boneIndex] !== 0;
-      const shouldFeed =
-        mode === "static" ||
-        !physicsEnabled ||
-        (includeDynamicWithBone && mode === "dynamicWithBone") ||
-        (includeDynamic && mode === "dynamic");
+      const shouldFeed = mode === "static" || !physicsEnabled ||
+        (seed && (mode === "dynamicWithBone" || mode === "dynamic"));
       if (!shouldFeed) continue;
       const bodyFromBone = this.bodyFromBone[i];
       if (!bodyFromBone) continue;
-      this.scratchBone.fromArray(input as ArrayLike<number>, boneIndex * 16);
+      const target = mode === "static" ? kinematicWorld?.[boneIndex] : undefined;
+      if (target) this.scratchBone.fromArray(target);
+      else this.scratchBone.fromArray(input, boneIndex * 16);
       this.scratchBody.multiplyMatrices(this.scratchBone, bodyFromBone);
       this.scratchBody.decompose(this.scratchTranslation, this.scratchRotation, this.scratchScale);
       this.scratchPosition[0] = this.scratchTranslation.x; this.scratchPosition[1] = this.scratchTranslation.y; this.scratchPosition[2] = this.scratchTranslation.z;

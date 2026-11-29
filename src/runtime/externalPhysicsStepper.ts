@@ -8,7 +8,12 @@ import {
   threeQuaternionToMmdInto,
   writeQuaternionToBuffer
 } from "./math.js";
-import { applyPhysicsOutputToSkeleton, createPrePhysicsInputBuffersIfNeeded, mergePhysicsOutputDeltas } from "./physicsPose.js";
+import {
+  AfterPhysicsKinematicTargets,
+  applyPhysicsOutputToSkeleton,
+  createPrePhysicsInputBuffersIfNeeded,
+  mergePhysicsOutputDeltas
+} from "./physicsPose.js";
 import type { PrePhysicsScratch } from "./physicsPose.js";
 import type { MmdFrameState, MmdRuntimeOptions, RuntimeExternalPhysicsData } from "./types.js";
 import {
@@ -21,6 +26,7 @@ type Mutable<T> = { -readonly [Key in keyof T]: T[Key] };
 
 export class ExternalPhysicsStepper {
   private externalPhysicsData: RuntimeExternalPhysicsData | undefined;
+  private kinematicTargets: AfterPhysicsKinematicTargets | undefined;
   private previousEvaluateSeconds: number | undefined;
   private readonly directBuffers: boolean;
   private readonly scratchExternalPhysicsInput = {
@@ -55,6 +61,7 @@ export class ExternalPhysicsStepper {
     preTranslations: new Float32Array(0),
     preRotations: new Float32Array(0),
     preWorldMatricesColumnMajor: new Float32Array(0),
+    modelSpace: false,
     composeWorldPositions: [],
     composeWorldRotations: [],
     composeMatrix: new THREE.Matrix4(),
@@ -75,6 +82,7 @@ export class ExternalPhysicsStepper {
 
   bind(data: RuntimeExternalPhysicsData | undefined): void {
     this.externalPhysicsData = data;
+    this.kinematicTargets = data && AfterPhysicsKinematicTargets.forModel(data);
     this.context.skeleton = undefined;
     this.context.rigidBodies = undefined;
     this.context.joints = undefined;
@@ -82,6 +90,8 @@ export class ExternalPhysicsStepper {
     this.context.inputTranslations = undefined;
     this.context.inputRotations = undefined;
     this.context.inputWorldMatricesColumnMajor = undefined;
+    this.context.inputWorldMatrixSpace = undefined;
+    this.context.inputKinematicBoneWorldMatrices = undefined;
     this.context.bonePhysicsToggles = undefined;
     this.output.translations = undefined;
     this.output.rotations = undefined;
@@ -97,6 +107,10 @@ export class ExternalPhysicsStepper {
     this.previousEvaluateSeconds = seconds;
   }
 
+  invalidateKinematicTargets(): void {
+    this.kinematicTargets?.invalidate();
+  }
+
   get activeBackend(): MmdPhysicsBackend | undefined {
     const backend = this.physicsBackend;
     return this.externalPhysicsData && backend && !backend.disabled && !backend.disposed ? backend : undefined;
@@ -107,6 +121,7 @@ export class ExternalPhysicsStepper {
     state: MmdFrameState,
     previousSeconds: number,
     bonePhysicsToggles: Record<string, number>,
+    poseSampled: boolean,
     started?: number,
     onPoseWork?: MmdRuntimeOptions["onPhysicsPoseWork"]
   ): boolean {
@@ -179,6 +194,8 @@ export class ExternalPhysicsStepper {
     const physicsInputRotations = prePhysics?.preRotations ?? inputRotations;
     const physicsInputWorldMatricesColumnMajor =
       prePhysics?.preWorldMatricesColumnMajor ?? inputWorldMatricesColumnMajor;
+    const modelSpace = prePhysics?.modelSpace === true;
+    this.kinematicTargets?.sample(mesh, poseSampled, modelSpace);
     let outputTranslations: Float32Array<ArrayBuffer>;
     if (directBuffers) {
       outputTranslations = directBuffers.outputTranslations;
@@ -230,6 +247,8 @@ export class ExternalPhysicsStepper {
     context.inputTranslations = physicsInputTranslations;
     context.inputRotations = physicsInputRotations;
     context.inputWorldMatricesColumnMajor = physicsInputWorldMatricesColumnMajor;
+    context.inputWorldMatrixSpace = modelSpace ? "model" : "world";
+    context.inputKinematicBoneWorldMatrices = this.kinematicTargets?.matrices;
     context.bonePhysicsToggles = bonePhysicsToggleBuffer;
     context.morphImpulses = data.morphImpulses;
     this.output.translations = outputTranslations;

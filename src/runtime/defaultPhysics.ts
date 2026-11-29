@@ -70,15 +70,21 @@ export function extractMmdWorldMatricesIntoFloat32(
   matrices: Float32Array<ArrayBuffer>
 ): Float32Array<ArrayBuffer> {
   for (let boneIndex = 0; boneIndex < mesh.skeleton.bones.length; boneIndex += 1) {
-    const bone = mesh.skeleton.bones[boneIndex];
-    const elements = bone.matrixWorld.elements;
-    const base = boneIndex * 16;
-    for (let column = 0; column < 4; column += 1) {
-      for (let row = 0; row < 4; row += 1) {
-        matrices[base + column * 4 + row] =
-          mmdMatrixAxisSigns[row] * elements[column * 4 + row] * mmdMatrixAxisSigns[column];
-      }
-    }
+    writeMmdMatrixInto(mesh.skeleton.bones[boneIndex].matrixWorld, matrices, boneIndex * 16);
   }
   return matrices;
+}
+
+export function writeMmdMatrixInto(
+  matrix: THREE.Matrix4,
+  matrices: Float32Array,
+  base: number
+): void {
+  const elements = matrix.elements;
+  for (let column = 0; column < 4; column += 1) {
+    for (let row = 0; row < 4; row += 1) {
+      matrices[base + column * 4 + row] =
+        mmdMatrixAxisSigns[row] * elements[column * 4 + row] * mmdMatrixAxisSigns[column];
+    }
+  }
 }

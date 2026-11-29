@@ -35,6 +35,10 @@ export interface MmdPhysicsStepContext {
   readonly inputTranslations?: MmdPhysicsNumericBuffer;
   readonly inputRotations?: MmdPhysicsNumericBuffer;
   readonly inputWorldMatricesColumnMajor?: MmdPhysicsNumericBuffer;
+  /** Matrix basis for appended colliders. Unspecified uses the caller's world space. */
+  readonly inputWorldMatrixSpace?: "model" | "world";
+  /** Optional pre-solver animation targets for Type 0 only, indexed by bone and in the same space as the base input. */
+  readonly inputKinematicBoneWorldMatrices?: readonly (MmdPhysicsNumericBuffer | undefined)[];
   readonly output?: MmdPhysicsOutputBuffers;
   readonly bonePhysicsToggles?: readonly boolean[] | Uint8Array;
   readonly morphImpulses?: readonly MmdPhysicsMorphImpulse[];
@@ -149,6 +153,12 @@ export function validateMmdPhysicsStepContext(
     "inputWorldMatricesColumnMajor",
     requireConcreteBackendFields
   );
+  context.inputKinematicBoneWorldMatrices?.forEach((matrix, index) => {
+    if (!matrix) return;
+    const path = `inputKinematicBoneWorldMatrices[${index}]`;
+    validateIntegerIndex(index, boneCount, diagnostics, path);
+    validateStepContextBuffer(matrix, 16, diagnostics, path, false);
+  });
   validateStepContextBuffer(
     context.output?.translations,
     boneCount * 3,

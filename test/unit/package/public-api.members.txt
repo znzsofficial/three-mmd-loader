@@ -2518,9 +2518,11 @@ interface MmdPhysicsStepContext
   readonly deltaSeconds: number
   readonly frame: number
   readonly frameRate: number
+  readonly inputKinematicBoneWorldMatrices?: readonly (MmdPhysicsNumericBuffer | undefined)[] | undefined
   readonly inputRotations?: MmdPhysicsNumericBuffer | undefined
   readonly inputTranslations?: MmdPhysicsNumericBuffer | undefined
   readonly inputWorldMatricesColumnMajor?: MmdPhysicsNumericBuffer | undefined
+  readonly inputWorldMatrixSpace?: "model" | "world" | undefined
   readonly joints?: readonly MmdPhysicsJoint[] | undefined
   readonly morphImpulses?: readonly MmdPhysicsMorphImpulse[] | undefined
   readonly output?: MmdPhysicsOutputBuffers | undefined
