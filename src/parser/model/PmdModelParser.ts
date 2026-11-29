@@ -55,6 +55,7 @@ export function parsePmd(bytes: Uint8Array, options: { skipGeometry?: boolean } 
   const uvs = skipGeometry ? new Float32Array(0) : new Float32Array(vertexCount * 2);
   const skinIndices = skipGeometry ? new Uint16Array(0) : new Uint16Array(vertexCount * 4);
   const skinWeights = skipGeometry ? new Float32Array(0) : new Float32Array(vertexCount * 4);
+  const edgeScale = new Float32Array(skipGeometry ? 0 : vertexCount);
   if (skipGeometry) {
     reader.skip(vertexCount * pmdVertexByteLength);
   } else {
@@ -75,7 +76,8 @@ export function parsePmd(bytes: Uint8Array, options: { skipGeometry?: boolean } 
       const weight = reader.u8() / 100;
       skinWeights[skin] = weight;
       skinWeights[skin + 1] = 1 - weight;
-      reader.skip(1);
+      // A nonzero vertex edge flag disables extrusion even on an outlined material.
+      edgeScale[i] = reader.u8() === 0 ? 1 : 0;
     }
   }
 
@@ -273,7 +275,7 @@ export function parsePmd(bytes: Uint8Array, options: { skipGeometry?: boolean } 
       additionalUvCount: 0,
       diagnostics
     },
-    geometry: { positions, normals, uvs, additionalUvs: [], indices, skinIndices, skinWeights },
+    geometry: { positions, normals, uvs, additionalUvs: [], indices, skinIndices, skinWeights, edgeScale },
     materials,
     skeleton,
     morphs,

@@ -187,6 +187,8 @@ function shouldCreateMorphSplitMeshes(modelData: LoaderMmdModelData): boolean {
 }
 
 function createRuntimeIkChains(modelData: LoaderMmdModelData): unknown[] {
+  // The PMD control weight represents one quarter of the CCD angle in radians.
+  const angleScale = modelData.metadata.format === "pmd" ? 4 : 1;
   return modelData.skeleton.bones
     .map((bone, boneIndex) => {
       if (!bone.ik) {
@@ -196,7 +198,7 @@ function createRuntimeIkChains(modelData: LoaderMmdModelData): unknown[] {
         goalBoneIndex: boneIndex,
         effectorBoneIndex: bone.ik.targetIndex,
         iterationCount: bone.ik.loopCount,
-        maxAnglePerIteration: bone.ik.limitAngle,
+        maxAnglePerIteration: bone.ik.limitAngle * angleScale,
         links: bone.ik.links.map((link) => ({
           boneIndex: link.boneIndex,
           enabled: true,
