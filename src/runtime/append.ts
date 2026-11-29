@@ -19,6 +19,7 @@ function readBoneLayer(bone: THREE.Bone): number {
 export function applyAppendTransforms(
   mesh: THREE.SkinnedMesh | undefined,
   appendOrder: readonly number[],
+  restTransforms: readonly RuntimeRestTransform[],
   scratchAppendTranslations: THREE.Vector3[],
   scratchAppendRotations: THREE.Quaternion[],
   scratchVector3A: THREE.Vector3,
@@ -53,7 +54,8 @@ export function applyAppendTransforms(
       continue;
     }
 
-    const sourceBone = bones[appendTransform.parentIndex];
+    const sourceIndex = appendTransform.parentIndex;
+    const sourceBone = bones[sourceIndex];
     if (!sourceBone) {
       continue;
     }
@@ -67,11 +69,16 @@ export function applyAppendTransforms(
       bone.quaternion.multiply(slerpQ);
     }
     if (flags.appendTranslate) {
-      const weightedTranslation = scratchVector3A.copy(
-        !flags.appendLocal && parentHasAppend
-          ? appendTranslations[appendTransform.parentIndex]
-          : sourceBone.position
-      );
+      const sourceAppend = appendTranslations[sourceIndex];
+      const weightedTranslation = scratchVector3A;
+      if (!flags.appendLocal && parentHasAppend) {
+        weightedTranslation.copy(sourceAppend);
+      } else {
+        // Recover the authored local delta, excluding the bind offset and any
+        // translation already inherited by the source in this pass.
+        weightedTranslation.subVectors(sourceBone.position, restTransforms[sourceIndex]?.position ?? zeroVector3);
+        weightedTranslation.sub(sourceAppend);
+      }
       weightedTranslation.multiplyScalar(weight);
       appendTranslations[index].copy(weightedTranslation);
       bone.position.add(weightedTranslation);
@@ -84,20 +91,17 @@ export function reapplyAppendTransformsForSources(
   sourceBoneIndices: ReadonlySet<number>,
   appendOrder: readonly number[],
   preAppendTransforms: readonly RuntimeRestTransform[],
+  appendTranslations: readonly THREE.Vector3[],
   scratchChangedBoneIndices: Set<number>,
   scratchReappliedBoneIndices: Set<number>,
-  scratchReapplyAppendTranslations: THREE.Vector3[],
   scratchReapplyAppendRotations: THREE.Quaternion[],
-  scratchVector3A: THREE.Vector3,
   scratchQuaternionA: THREE.Quaternion
 ): void {
   if (!mesh || sourceBoneIndices.size === 0 || preAppendTransforms.length === 0) {
     return;
   }
   const bones = mesh.skeleton.bones;
-  const appendTranslations = scratchReapplyAppendTranslations;
   const appendRotations = scratchReapplyAppendRotations;
-  resetVectorScratchArray(appendTranslations, bones.length);
   resetQuaternionScratchArray(appendRotations, bones.length);
   const changedBoneIndices = scratchChangedBoneIndices;
   const reappliedBoneIndices = scratchReappliedBoneIndices;
@@ -156,19 +160,9 @@ export function reapplyAppendTransformsForSources(
         bone.quaternion.multiply(weightedRotation);
       }
       if (flags.appendTranslate) {
-        const sourceTranslation = scratchVector3A.copy(
-          !flags.appendLocal && parentHasAppend
-            ? appendTranslations[appendTransform.parentIndex]
-            : sourceBone.position
-        );
-        if (flags.appendLocal || !parentHasAppend) {
-          sourceTranslation.sub(
-            preAppendTransforms[appendTransform.parentIndex]?.position ?? zeroVector3
-          );
-        }
-        const weightedTranslation = sourceTranslation.multiplyScalar(appendTransform.weight);
-        appendTranslations[index].copy(weightedTranslation);
-        bone.position.add(weightedTranslation);
+        // IK changes rotations only; restoring the authored pose must not
+        // discard translations already evaluated in append order.
+        bone.position.add(appendTranslations[index]);
       }
       reappliedBoneIndices.add(index);
       changedBoneIndices.add(index);

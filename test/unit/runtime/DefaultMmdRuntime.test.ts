@@ -442,21 +442,22 @@ describe("DefaultMmdRuntime", () => {
   it("propagates post-IK append transform reapplication through append chains", () => {
     const ikSource = new THREE.Bone();
     ikSource.name = "ikSource";
+    ikSource.position.x = 2;
     const effector = new THREE.Bone();
     effector.name = "effector";
     effector.position.set(1, 0, 0);
     ikSource.add(effector);
     const goal = new THREE.Bone();
     goal.name = "goal";
-    goal.position.set(0, 1, 0);
+    goal.position.set(3, 1, 0);
     const appendA = new THREE.Bone();
     appendA.name = "appendA";
     appendA.userData.mmdAppendTransform = { parentIndex: 0, weight: 1 };
-    appendA.userData.mmdFlags = { appendRotate: true };
+    appendA.userData.mmdFlags = { appendRotate: true, appendTranslate: true };
     const appendB = new THREE.Bone();
     appendB.name = "appendB";
     appendB.userData.mmdAppendTransform = { parentIndex: 3, weight: 1 };
-    appendB.userData.mmdFlags = { appendRotate: true };
+    appendB.userData.mmdFlags = { appendRotate: true, appendTranslate: true };
     const mesh = new THREE.SkinnedMesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
     mesh.add(ikSource, goal, appendA, appendB);
     mesh.bind(new THREE.Skeleton([ikSource, effector, goal, appendA, appendB]));
@@ -470,13 +471,68 @@ describe("DefaultMmdRuntime", () => {
       }
     ];
 
+    const animation = createEmptyMmdAnimation();
+    animation.boneTracks.ikSource = createBoneTrack([
+      { frame: 0, translation: [1, 0, 0], rotation: [0, 0, 0, 1] }
+    ]);
+    animation.boneTracks.appendA = createBoneTrack([
+      { frame: 0, translation: [0, 2, 0], rotation: [0, 0, 0, 1] }
+    ]);
     const runtime = new DefaultMmdRuntime();
-    runtime.setAnimation(createEmptyMmdAnimation(), mesh);
+    runtime.setAnimation(animation, mesh);
     runtime.evaluate(0);
 
+    expect(appendA.position.toArray()).toEqual([1, 2, 0]);
+    expect(appendB.position.toArray()).toEqual([1, 0, 0]);
     expect(Math.abs(appendA.quaternion.z)).toBeGreaterThan(0.5);
     expect(appendB.quaternion.z).toBeCloseTo(appendA.quaternion.z, 5);
     expect(appendB.quaternion.w).toBeCloseTo(appendA.quaternion.w, 5);
+  });
+
+  it("preserves an append source's inherited and authored deltas when only its IK rotates", () => {
+    const upstream = new THREE.Bone();
+    upstream.name = "upstream";
+    upstream.position.x = 2;
+    const source = new THREE.Bone();
+    source.name = "source";
+    source.userData.mmdAppendTransform = { parentIndex: 0, weight: 0.5 };
+    source.userData.mmdFlags = { appendTranslate: true };
+    const tip = new THREE.Bone();
+    tip.position.x = 1;
+    source.add(tip);
+    const goal = new THREE.Bone();
+    goal.position.set(3, 1, 0);
+    const inherited = new THREE.Bone();
+    inherited.userData.mmdAppendTransform = { parentIndex: 1, weight: -0.25 };
+    inherited.userData.mmdFlags = { appendTranslate: true };
+    const local = new THREE.Bone();
+    local.userData.mmdAppendTransform = { parentIndex: 1, weight: 0.25 };
+    local.userData.mmdFlags = { appendTranslate: true, appendLocal: true };
+    const mesh = new THREE.SkinnedMesh();
+    mesh.add(upstream, source, goal, inherited, local);
+    mesh.bind(new THREE.Skeleton([upstream, source, tip, goal, inherited, local]));
+    mesh.userData.mmdIkChains = [
+      { goalBoneIndex: 3, effectorBoneIndex: 2, iterationCount: 4, links: [{ boneIndex: 1 }] }
+    ];
+    const animation = createEmptyMmdAnimation();
+    animation.boneTracks.upstream = createBoneTrack([
+      { frame: 0, translation: [4, 0, 0], rotation: [0, 0, 0, 1] }
+    ]);
+    animation.boneTracks.source = createBoneTrack([
+      { frame: 0, translation: [1, 0, 0], rotation: [0, 0, 0, 1] }
+    ]);
+    const runtime = new DefaultMmdRuntime();
+    runtime.setAnimation(animation, mesh);
+
+    runtime.evaluate(0, { ik: false });
+    expect(source.position.x).toBe(3);
+    expect(inherited.position.x).toBe(-0.5);
+    expect(local.position.x).toBe(0.25);
+
+    runtime.evaluate(0);
+    expect(tip.getWorldPosition(new THREE.Vector3()).distanceTo(goal.position)).toBeLessThan(1e-5);
+    expect(inherited.position.x).toBe(-0.5);
+    expect(local.position.x).toBe(0.25);
   });
 
   it("updates the next IK goal through append rotation for a Japanese hand-twist name", () => {
@@ -552,30 +608,42 @@ describe("DefaultMmdRuntime", () => {
     expect(appendB.quaternion.w).toBeCloseTo(appendA.quaternion.w, 5);
   });
 
-  it("reuses append transform scratch state without carrying translations between frames", () => {
+  it("applies only the authored append translation and restores it across frames", () => {
+    const parent = new THREE.Bone();
+    parent.name = "parent";
     const source = new THREE.Bone();
     source.name = "source";
+    source.position.y = 2;
+    parent.add(source);
     const append = new THREE.Bone();
-    append.name = "append";
-    append.userData.mmdAppendTransform = { parentIndex: 0, weight: 0.5 };
+    append.position.set(3, 4, 0);
+    append.userData.mmdAppendTransform = { parentIndex: 1, weight: 0.5 };
     append.userData.mmdFlags = { appendTranslate: true };
     const mesh = new THREE.SkinnedMesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
-    mesh.add(source, append);
-    mesh.bind(new THREE.Skeleton([source, append]));
+    mesh.add(parent, append);
+    mesh.bind(new THREE.Skeleton([parent, source, append]));
     const animation = createEmptyMmdAnimation();
+    animation.boneTracks.parent = createBoneTrack([
+      { frame: 0, translation: [0, 0, 0], rotation: [0, 0, Math.SQRT1_2, Math.SQRT1_2] }
+    ]);
     animation.boneTracks.source = createBoneTrack([
-      { frame: 0, translation: [2, 0, 0], rotation: [0, 0, 0, 1] },
-      { frame: 1, translation: [0, 0, 0], rotation: [0, 0, 0, 1] }
+      { frame: 0, translation: [0, 0, 0], rotation: [0, 0, 0, 1] },
+      { frame: 1, translation: [2, 0, 0], rotation: [0, 0, 0, 1] },
+      { frame: 2, translation: [0, 0, 0], rotation: [0, 0, 0, 1] }
     ]);
 
     const runtime = new DefaultMmdRuntime();
     runtime.setAnimation(animation, mesh);
     runtime.evaluate(0, { ik: false, physics: false });
-    expect(append.position.x).toBeCloseTo(1);
+    expect(source.getWorldPosition(new THREE.Vector3()).x).toBeCloseTo(-2);
+    expect(append.position.toArray()).toEqual([3, 4, 0]);
 
     runtime.evaluate(1 / 30, { ik: false, physics: false });
+    expect(append.position.toArray()).toEqual([4, 4, 0]);
 
-    expect(append.position.x).toBeCloseTo(0);
+    runtime.evaluate(2 / 30, { ik: false, physics: false });
+    runtime.evaluate(0, { ik: false, physics: false });
+    expect(append.position.toArray()).toEqual([3, 4, 0]);
   });
 
   it("does not reuse stale pre-append transforms after resetPose and clearAnimation", () => {

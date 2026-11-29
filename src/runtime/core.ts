@@ -68,7 +68,6 @@ export class DefaultMmdRuntime implements MmdRuntime {
   private cachedAppendTransformOrder: number[] = [];
   private readonly scratchReapplyChangedAppendBoneIndices = new Set<number>();
   private readonly scratchReappliedAppendBoneIndices = new Set<number>();
-  private readonly scratchReapplyAppendTranslations: THREE.Vector3[] = [];
   private readonly scratchReapplyAppendRotations: THREE.Quaternion[] = [];
   private readonly scratchVector3A = new THREE.Vector3();
   private readonly scratchQuaternionA = new THREE.Quaternion();
@@ -282,7 +281,6 @@ export class DefaultMmdRuntime implements MmdRuntime {
     this.cachedAppendTransformOrder = appendTransformOrder(mesh.skeleton.bones);
     prepareVector3ScratchArray(this.scratchAppendTranslations, boneCount);
     prepareQuaternionScratchArray(this.scratchAppendRotations, boneCount);
-    prepareVector3ScratchArray(this.scratchReapplyAppendTranslations, boneCount);
     prepareQuaternionScratchArray(this.scratchReapplyAppendRotations, boneCount);
     preparePreAppendTransforms(mesh.skeleton.bones, this.preAppendTransforms);
     this.restTransforms = mesh.skeleton.bones.map((bone) => ({
@@ -428,6 +426,7 @@ export class DefaultMmdRuntime implements MmdRuntime {
     applyAppendTransforms(
       this.mesh,
       this.cachedAppendTransformOrder,
+      this.restTransforms,
       this.scratchAppendTranslations,
       this.scratchAppendRotations,
       this.scratchVector3A,
@@ -442,11 +441,10 @@ export class DefaultMmdRuntime implements MmdRuntime {
       sourceBoneIndices,
       this.cachedAppendTransformOrder,
       this.preAppendTransforms,
+      this.scratchAppendTranslations,
       this.scratchReapplyChangedAppendBoneIndices,
       this.scratchReappliedAppendBoneIndices,
-      this.scratchReapplyAppendTranslations,
       this.scratchReapplyAppendRotations,
-      this.scratchVector3A,
       this.scratchQuaternionA
     );
   }
