@@ -1,6 +1,7 @@
 import type { MaterialFlags } from "../parser/model/modelTypes.js";
 import { MMD_SELF_SHADOW_LAYER } from "../three/shadow.js";
 import * as THREE from "three/webgpu";
+import { enableMmdTslSdefShadows, prepareMmdTslSdefGeometry, setupMmdTslSdefPosition } from "./sdef-skinning.js";
 
 interface MmdShadowMaterialMetadata {
   readonly flags?: Partial<MaterialFlags>;
@@ -11,7 +12,7 @@ interface MmdTslTextureReferences {
 }
 
 interface ShadowCasterBucket {
-  readonly material: THREE.Material;
+  readonly material: THREE.MeshBasicNodeMaterial;
   readonly groups: ShadowGeometryGroup[];
 }
 
@@ -94,6 +95,7 @@ export function createMmdTslShadowCaster(
     return null;
   }
 
+  const sdef = prepareMmdTslSdefGeometry(mesh);
   const geometry = createShadowCasterGeometry(mesh.geometry, buckets);
   const materials = buckets.map((bucket) => bucket.material);
   const proxy = new THREE.SkinnedMesh(geometry, materials.length === 1 ? materials[0] : materials);
@@ -106,6 +108,10 @@ export function createMmdTslShadowCaster(
   proxy.receiveShadow = false;
   proxy.frustumCulled = mesh.frustumCulled;
   proxy.layers.set(normalizeShadowLayer(options.shadowLayer));
+  if (sdef) {
+    for (const material of materials) material.setupPosition = setupMmdTslSdefPosition;
+    enableMmdTslSdefShadows(proxy);
+  }
   proxy.userData.mmdTslShadowCaster = {
     opaqueDraws: opaqueBuckets.size,
     alphaTestDraws: alphaBuckets.size,

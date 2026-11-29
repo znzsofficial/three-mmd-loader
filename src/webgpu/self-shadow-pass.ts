@@ -5,6 +5,7 @@ import { MMD_SELF_SHADOW_LAYER } from "../three/shadow.js";
 import { createMmdTslShadowVisibilityNode } from "./shadow-visibility.js";
 import { getMmdShadowProjection } from "../three/mmd-shadow-projection.js";
 import { castsMmdReferenceShadow } from "../three/material/material-shadow-casting.js";
+import { setupMmdTslSdefPosition } from "./sdef-skinning.js";
 
 export interface MmdTslSelfShadowPass {
   readonly renderTarget: THREE.RenderTarget;
@@ -67,6 +68,7 @@ export function createMmdTslSelfShadowPass(
     // This directional pass owns its override independently of Three's light cache.
     shadowMaterial = new THREE.NodeMaterial();
     shadowMaterial.name = "ShadowMaterial";
+    shadowMaterial.setupPosition = setupMmdTslSdefPosition;
     shadowMaterial.colorNode = vec4(0, 0, 0, 1);
     shadowMaterial.blending = THREE.NoBlending;
     shadowMaterial.fog = false;

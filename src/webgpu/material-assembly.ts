@@ -7,6 +7,7 @@ import {
   syncMmdTslMaterialState,
   type MmdTslMaterialCoreOptions
 } from "./material-core.js";
+import { enableMmdTslSdefShadows, prepareMmdTslSdefGeometry, setupMmdTslSdefPosition } from "./sdef-skinning.js";
 
 type MmdSourceMaterial = THREE.Material & {
   map?: THREE.Texture | null;
@@ -158,9 +159,11 @@ export function replaceMmdModelMaterialsWithTsl(
   mesh: THREE.Mesh,
   options: MmdTslMaterialAssemblyOptions = {}
 ): void {
+  const sdef = prepareMmdTslSdefGeometry(mesh);
   const sourceMaterials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
   const nodeMaterials = sourceMaterials.map((sourceMaterial) => {
     const nodeMaterial = createMmdTslMaterialFromSource(sourceMaterial, options);
+    if (sdef) nodeMaterial.setupPosition = setupMmdTslSdefPosition;
     // Replacement transfers the source material's lifetime to the node
     // material without disposing textures that remain in the TSL graph.
     nodeMaterial.addEventListener("dispose", disposeSourceMaterialOnce(sourceMaterial));
@@ -170,6 +173,7 @@ export function replaceMmdModelMaterialsWithTsl(
   if (options.appendOutlineGroups === true) {
     appendMmdTslOutlineGroups(mesh, options);
   }
+  if (sdef) enableMmdTslSdefShadows(mesh);
 }
 
 /** @experimental */
@@ -177,6 +181,7 @@ export function appendMmdTslOutlineGroups(
   mesh: THREE.Mesh,
   options: MmdTslMaterialAssemblyOptions = {}
 ): number {
+  const sdef = prepareMmdTslSdefGeometry(mesh);
   const materialList = Array.isArray(mesh.material) ? [...mesh.material] : [mesh.material];
   const bodyGroups = mesh.geometry.groups.map((group) => ({
     start: group.start,
@@ -194,6 +199,7 @@ export function appendMmdTslOutlineGroups(
       continue;
     }
     const outlineMaterial = createMmdTslOutlineMaterial(metadata, options, group.materialIndex);
+    if (sdef) outlineMaterial.setupPosition = setupMmdTslSdefPosition;
     const outlineMaterialIndex = materialList.length;
     materialList.push(outlineMaterial);
     mesh.geometry.addGroup(group.start, group.count, outlineMaterialIndex);
