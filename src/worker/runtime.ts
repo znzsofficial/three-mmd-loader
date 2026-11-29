@@ -278,6 +278,7 @@ export class WorkerMmdRuntime implements MmdRuntime {
     return this.frameStateScratch;
   }
 
+  /** An aborted request can still run in the worker, but its pose is not applied. */
   tickAsync(seconds: number, options?: MmdRuntimeAsyncTickOptions): Promise<MmdFrameState> {
     this.assertActive();
     if (options?.signal?.aborted) {
@@ -439,14 +440,7 @@ export class WorkerMmdRuntime implements MmdRuntime {
   }
 
   private applyPose(pose: MmdRuntimePoseBuffer, requestId?: number): void {
-    const isCurrent = pose.epoch === this.currentEpoch && pose.sequence > this.lastAppliedSequence;
-    if (isCurrent) {
-      applyMmdRuntimePoseToMesh(pose, this.mesh, this.applyScratch);
-      this.lastAppliedSequence = pose.sequence;
-      this.copyPoseFrameState(pose);
-      this.lastPoseAgeSeconds = Math.max(this.lastRequestedSeconds - pose.seconds, 0);
-      this.resolveSettledRequest(requestId, pose.epoch);
-    }
+    this.applyCurrentPose(pose, requestId);
     this.recycleCommand.pose = pose;
     this.worker.postMessage(
       this.recycleCommand as MmdRuntimeWorkerCommand,
@@ -466,18 +460,43 @@ export class WorkerMmdRuntime implements MmdRuntime {
       if (!pose) {
         throw new Error(`MMD runtime shared pose slot is not ready: ${slotIndex}`);
       }
-      const isCurrent = pose.epoch === this.currentEpoch && pose.sequence > this.lastAppliedSequence;
-      if (isCurrent) {
-        applyMmdRuntimePoseToMesh(pose, this.mesh, this.applyScratch);
-        this.lastAppliedSequence = pose.sequence;
-        this.copyPoseFrameState(pose);
-        this.lastPoseAgeSeconds = Math.max(this.lastRequestedSeconds - pose.seconds, 0);
-        this.resolveSettledRequest(requestId, pose.epoch);
-      }
+      this.applyCurrentPose(pose, requestId);
       releaseMmdRuntimeSharedPoseReadSlot(slot);
       this.post(this.sharedReleaseCommand);
     } catch (error) {
       this.activateFallback(error);
+    }
+  }
+
+  private applyCurrentPose(pose: MmdRuntimePoseBuffer, requestId?: number): void {
+    if (pose.epoch !== this.currentEpoch) {
+      return;
+    }
+    const request = requestId === undefined ? undefined : this.settledRequests.get(requestId);
+    if (requestId !== undefined) {
+      // Aborting removes the request, not its in-flight worker reply.
+      if (!request || request.epoch !== pose.epoch) {
+        return;
+      }
+      if (request.signal?.aborted) {
+        this.rejectSettledRequest(requestId, createAbortError());
+        return;
+      }
+    }
+    if (pose.sequence <= this.lastAppliedSequence) {
+      if (requestId !== undefined) {
+        this.rejectSettledRequest(requestId, new Error("MMD runtime settled request was superseded by a newer pose"));
+      }
+      return;
+    }
+    applyMmdRuntimePoseToMesh(pose, this.mesh, this.applyScratch);
+    this.lastAppliedSequence = pose.sequence;
+    this.copyPoseFrameState(pose);
+    this.lastPoseAgeSeconds = Math.max(this.lastRequestedSeconds - pose.seconds, 0);
+    if (requestId !== undefined && request) {
+      this.settledRequests.delete(requestId);
+      this.detachAbortListener(request);
+      request.resolve(this.snapshotFrameState());
     }
   }
 
@@ -568,19 +587,6 @@ export class WorkerMmdRuntime implements MmdRuntime {
     const requestId = this.nextRequestId;
     this.nextRequestId += 1;
     return requestId;
-  }
-
-  private resolveSettledRequest(requestId: number | undefined, epoch: number): void {
-    if (requestId === undefined) {
-      return;
-    }
-    const request = this.settledRequests.get(requestId);
-    if (!request || request.epoch !== epoch) {
-      return;
-    }
-    this.settledRequests.delete(requestId);
-    this.detachAbortListener(request);
-    request.resolve(this.snapshotFrameState());
   }
 
   private rejectSettledRequest(requestId: number, error: Error): void {

@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 import { resolve } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ThreeMmdLoader } from "../../../src/index.js";
 import { DefaultMmdRuntime } from "../../../src/runtime/index.js";
@@ -101,6 +101,79 @@ describe("WorkerMmdRuntime", () => {
     expect(transport.recycleCount).toBe(1);
     runtime.dispose();
   });
+
+  it.each(["disabled", "required"] as const)(
+    "returns an aborted pose without applying it or invalidating another request (%s shared memory)",
+    async (sharedMemory) => {
+      vi.stubGlobal("crossOriginIsolated", true);
+      const transport = new ManualWorker();
+      const factory = createWorkerMmdRuntimeFactory({ workerFactory: () => transport, sharedMemory });
+      try {
+        const model = await new ThreeMmdLoader({ runtimeFactory: factory }).loadModel(
+          await readFile(resolve("test/fixtures/test_1bone_cube.pmx")),
+          { outline: false, materialRenderOrder: false }
+        );
+        const runtime = model.runtime as WorkerMmdRuntime;
+        const bone = model.mesh.skeleton.bones[0];
+        const startX = bone.position.x;
+        const controller = new AbortController();
+        const aborted = model.updateAsync(0.25, { signal: controller.signal });
+        const abortedTick = transport.lastSettledTick();
+        const current = model.updateAsync(0.5);
+        const currentTick = transport.lastSettledTick();
+        if (!abortedTick?.requestId || !currentTick?.requestId) {
+          throw new Error("Expected two settled worker ticks");
+        }
+        controller.abort();
+        await expect(aborted).rejects.toMatchObject({ name: "AbortError" });
+
+        function deliver(tick: NonNullable<typeof abortedTick>, sequence: number): void {
+          const pose = createMmdRuntimePoseBuffer(
+            model.mesh.skeleton.bones.length, model.mesh.morphTargetInfluences?.length ?? 0
+          );
+          pose.worldMatricesColumnMajor.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, sequence, 0, 0, 1]);
+          Object.assign(pose, { epoch: tick.epoch, sequence, seconds: tick.seconds, frame: tick.seconds * 30 });
+          if (sharedMemory === "required") {
+            const slots = transport.sharedPoseSlots ?? [];
+            const slot = acquireMmdRuntimeSharedPoseWriteSlot(slots);
+            if (!slot) {
+              throw new Error("Expected a writable shared pose slot");
+            }
+            publishMmdRuntimeSharedPose(slot, pose);
+            transport.emit({ type: "sharedPose", slot: slots.indexOf(slot), requestId: tick.requestId });
+            expect(Atomics.load(slot.control, 0)).toBe(0);
+          } else {
+            transport.emit({ type: "pose", pose, requestId: tick.requestId });
+          }
+        }
+
+        deliver(abortedTick, 1);
+        expect(runtime.frameState().seconds).toBe(0);
+        expect(bone.position.x).toBe(startX);
+        deliver(currentTick, 2);
+        await expect(current).resolves.toEqual({ seconds: 0.5, frame: 15, frameRate: 30 });
+        expect(bone.position.x).toBe(2);
+        expect(transport.recycleCount + transport.sharedReleaseCount).toBe(2);
+
+        const overtaken = model.updateAsync(0.6);
+        const overtakenTick = transport.lastSettledTick()!;
+        const latest = model.updateAsync(0.7);
+        const latestTick = transport.lastSettledTick()!;
+        deliver(latestTick, 4);
+        await expect(latest).resolves.toMatchObject({ seconds: 0.7 });
+        const rejected = expect(overtaken).rejects.toThrow("superseded");
+        deliver(overtakenTick, 3);
+        await rejected;
+        expect(runtime.frameState().seconds).toBe(0.7);
+        expect(bone.position.x).toBe(4);
+        expect(transport.recycleCount + transport.sharedReleaseCount).toBe(4);
+        runtime.dispose();
+      } finally {
+        factory.dispose();
+        vi.unstubAllGlobals();
+      }
+    }
+  );
 
   it("rejects settled requests on abort, epoch change, and crash", async () => {
     let transport: ManualWorker | undefined;
