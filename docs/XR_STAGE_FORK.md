@@ -1,6 +1,6 @@
-# XR Stage fork of 0.9.0
+# XR Stage fork of 0.9.1
 
-XR Stage uses the npm release of `@yohawing/three-mmd-loader` plus a patch derived from this fork's built `dist/`. The base is **npm `0.9.0` / upstream `v0.9.0` (`62ce047`)**. Keep the published entry points, dependency contract and mmd-anim/Bullet binaries; the extra stage APIs live in this source tree.
+XR Stage uses the npm release of `@yohawing/three-mmd-loader` plus a patch derived from this fork's built `dist/`. The base is **npm `0.9.1` / upstream `v0.9.1` (`6d53bd1`)**. Keep the published entry points, dependency contract and mmd-anim/Bullet binaries; the extra stage APIs live in this source tree.
 
 ## Sync policy
 
@@ -12,14 +12,16 @@ XR Stage uses the npm release of `@yohawing/three-mmd-loader` plus a patch deriv
 
 The shared material/outline geometry fix [`3f3c82a`](https://github.com/yohawing/three-mmd-loader/commit/3f3c82a3fc881bd3803276ad3a2e1335e5dc5a33), rigid-body range queries and r186/r187 TSL self-shadow compatibility are in 0.9.0. Keep their upstream implementations. Outside draw callbacks, read the proxy's `start` and `count` from `userData.mmdMaterialRenderProxy` or `userData.mmdOutlineProxy`, not the shared geometry's `drawRange`.
 
-The native source pin is `mmd-anim v0.5.5` (`3bbd5b0`). The parser WASM, Bullet classic and worker WASM and generated bindings come from the integrity-checked 0.9.0 package. SHA-256: parser `530f14f7b3df03fdeb9ed8e4b6130f5344fd2b6d2bbbfcb195a3a82be72e598c`; classic Bullet `b82107ac43d0ec79f9bc0a601ec6a773401e13d007bc4c9113e34f17e772b990`.
+0.9.1 supplies shared skeleton sync ([#48](https://github.com/yohawing/three-mmd-loader/pull/48)) and PMX material morphs in both renderers ([#51](https://github.com/yohawing/three-mmd-loader/pull/51), shipped via [#52](https://github.com/yohawing/three-mmd-loader/pull/52)). The loaded-model facade runs the upstream material sync after the active evaluator and applies the fork's UV sync separately.
+
+The native source pin is `mmd-anim v0.5.7` (`ea8153c`), with [empty Bullet manifold skipping](https://github.com/yohawing/mmd-anim/pull/73). Both WASM binaries and the generated bindings come from the integrity-checked 0.9.1 package. SHA-256: parser `143cdb90c49148db3936292eed2b2bec0d02d413eb55aec31fef9073043c6347`; classic and worker Bullet `7b855c741525910a97973f7ee070732af759a761b4c79d0d355a1a1476205717`.
 
 ## Retained XR Stage extensions
 
 - **Contact queries:** `debugPhysicsContactsForRigidBodyRange(first, count)` returns contacts involving either body in the half-open range. The native debug buffer is still collected in full. `readRigidBodyCenters(indices, out)` reads XYZ triples in the requested order. Only use `out` if the call returns `true`.
 - **Switching physics:** `ThreeMmdLoader.createDetachedRuntime(context)` uses the loader's existing runtime selection. `model.exchangeRuntime(next)` changes the evaluator used by the loaded mesh's animation and update methods, returning the old evaluator. The caller manages animation rebinding and disposal of the old evaluator.
-- **Animation and rendering:** CCD iterations compose the active chains and their ancestors. Both tick paths update shared skeleton palettes once per rendering hierarchy. On the JS runtime, `captureStageSnapshots: false` skips intermediate debug copies; `coalescePhysicsWorldUpdates: true` can also defer intermediate matrix propagation to the active external physics pass. Neither option changes the default debugging behaviour.
+- **Animation:** CCD iterations compose the active chains and their ancestors. On the JS runtime, `captureStageSnapshots: false` skips intermediate debug copies; `coalescePhysicsWorldUpdates: true` can also defer intermediate matrix propagation to the active external physics pass. Neither option changes the default debugging behaviour.
 - **Timing:** `onPhysicsPoseWork` measures animation/IK, input preparation, backend, and writeback. Bullet's `onStepWork` breaks down successful calls into input, native world step, and output; a reset/seed has no world-step time. Loader `performance: { enabled: false, onMeasure }` reports timings without filename-bearing global User Timing marks.
 - **Material alpha:** geometry-aware scans reuse alpha samples for shared decoded images while classifying each material's UVs separately. A caller can also supply `localPngAlphaTiles` for repeated loads of the same local PNG `File`. Default GPU textures remain model-owned, not shared between models.
-- **Surface morphs:** after `model.update()` or `updateAsync()`, apply evaluated PMX diffuse/edge alpha to the affected draws and standard/additional UV offsets to their bound attributes, including split geometry. Held UV weights do not dirty the attribute again. The facade consumes expanded weights; supply direct manual input to the evaluator with `morphOverrides`. This change does not evaluate other PMX material morph components.
+- **UV morphs:** after `model.update()` or `updateAsync()`, apply standard/additional UV offsets to the bound attributes, including split geometry. Held UV weights do not dirty the attribute again. The facade consumes expanded weights; supply direct manual input to the evaluator with `morphOverrides`.
 - **XR rendering policy:** the game disables the dedicated MMD self-shadow pass in XR and removes its shadow-only proxy. This is independent of 0.9.0's support for running the pass on r187.

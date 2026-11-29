@@ -343,33 +343,37 @@ describe("MmdAnimRuntime", () => {
   });
 });
 
-// Only the render root is supplied, so these counts exclude pose evaluation
-// on a bound mesh. Both tick implementations must obey the same contract.
-it.each(["js", "wasm"])('%s tick updates each distinct render skeleton once, including after rebinding', (kind) => {
-  const runtime = kind === "js" ? new DefaultMmdRuntime() : MmdAnimRuntime.fromPmxBytes(createFakeWasmModule(), new Uint8Array([1]));
-  const root = new THREE.Group(), group = new THREE.Group(), bone = new THREE.Bone();
-  const a = new THREE.Skeleton([bone], [new THREE.Matrix4()]);
-  const b = new THREE.Skeleton([bone], [new THREE.Matrix4().makeTranslation(-1, 0, 0)]);
-  const skins = [a, b, a, b].map(skeleton => {
+it.each(["JS", "WASM"])("%s tick updates each distinct render skeleton once", (kind) => {
+  const runtime = kind === "JS"
+    ? new DefaultMmdRuntime()
+    : MmdAnimRuntime.fromPmxBytes(createFakeWasmModule(), new Uint8Array([1]));
+  const root = new THREE.Group();
+  const group = new THREE.Group();
+  const bone = new THREE.Bone();
+  const body = new THREE.Skeleton([bone], [new THREE.Matrix4()]);
+  const other = new THREE.Skeleton([bone], [new THREE.Matrix4().makeTranslation(-1, 0, 0)]);
+  const [mesh, otherMesh, outline, otherOutline] = [body, other, body, other].map((skeleton) => {
     const skin = new THREE.SkinnedMesh();
     skin.bind(skeleton, new THREE.Matrix4());
     return skin;
   });
-  root.add(skins[0], group, bone);
-  group.add(...skins.slice(1));
-  const updatesA = vi.spyOn(a, "update"), updatesB = vi.spyOn(b, "update");
+  root.add(mesh, group, bone);
+  group.add(otherMesh, outline, otherOutline);
+  const bodyUpdate = vi.spyOn(body, "update");
+  const otherUpdate = vi.spyOn(other, "update");
 
+  // Pass only the render root so the separate pose-evaluation update is excluded.
   bone.position.x = 3;
-  runtime.tick(0, { mesh: root, physics: false });
-  expect([a.boneMatrices[12], b.boneMatrices[12]]).toEqual([3, 2]);
-  expect([updatesA.mock.calls.length, updatesB.mock.calls.length]).toEqual([1, 1]);
+  runtime.tick(0, { mesh: root });
+  expect([body.boneMatrices[12], other.boneMatrices[12]]).toEqual([3, 2]);
+  expect([bodyUpdate.mock.calls.length, otherUpdate.mock.calls.length]).toEqual([1, 1]);
 
-  skins[0].bind(b, new THREE.Matrix4());
-  group.remove(skins[2]);
+  mesh.bind(other, new THREE.Matrix4());
+  group.remove(outline);
   bone.position.x = 7;
-  runtime.tick(0, { mesh: root, physics: false });
-  expect([a.boneMatrices[12], b.boneMatrices[12]]).toEqual([3, 6]);
-  expect([updatesA.mock.calls.length, updatesB.mock.calls.length]).toEqual([1, 2]);
+  runtime.tick(0, { mesh: root });
+  expect([body.boneMatrices[12], other.boneMatrices[12]]).toEqual([3, 6]);
+  expect([bodyUpdate.mock.calls.length, otherUpdate.mock.calls.length]).toEqual([1, 2]);
 });
 
 interface FakeWasmModule extends MmdAnimRuntimeWasmModule {

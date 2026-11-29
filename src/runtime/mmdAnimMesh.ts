@@ -96,3 +96,19 @@ export function ensureScratchMatrixArrayLength(
   matrices.length = length;
   return matrices;
 }
+
+export function isObject3D(value: unknown): value is THREE.Object3D {
+  return value instanceof THREE.Object3D || hasBooleanFlag(value, "isObject3D");
+}
+
+export function isSkinnedMesh(value: THREE.Object3D): value is THREE.SkinnedMesh {
+  return value instanceof THREE.SkinnedMesh || hasBooleanFlag(value, "isSkinnedMesh");
+}
+
+function hasBooleanFlag(value: unknown, key: "isObject3D" | "isSkinnedMesh"): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<typeof key, unknown>)[key] === true
+  );
+}

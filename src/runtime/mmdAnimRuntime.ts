@@ -6,8 +6,8 @@ import type { MmdPhysicsBackend } from "../physics/index.js";
 import { sampleMmdCameraTrackInto, sampleMmdLightTrackInto } from "./sceneTrackSampling.js";
 import { DefaultMmdRuntime } from "./core.js";
 import { ExternalPhysicsStepper } from "./externalPhysicsStepper.js";
-import { isObject3D, isSkinnedMesh, syncRuntimeMeshForRender } from "./renderSync.js";
 import { normalizeFrameRate } from "./math.js";
+import { syncRuntimeMeshForRender } from "./renderSync.js";
 import { syncMorphSplitTargetInfluences } from "./morphSplitSync.js";
 import type { MmdHostRigDefinition, MmdHostRigPose, MmdAnimRuntimeWasmHostRig } from "./hostRig.js";
 import { HostRigPhysics } from "./hostRigPhysics.js";
@@ -41,7 +41,9 @@ import {
   syncWorldMatricesToSkeleton,
   writeParentBoneIndices,
   syncMorphWeights,
-  ensureScratchMatrixArrayLength
+  ensureScratchMatrixArrayLength,
+  isObject3D,
+  isSkinnedMesh
 } from "./mmdAnimMesh.js";
 
 type MutableFrameState = {

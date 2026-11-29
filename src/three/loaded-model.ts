@@ -11,7 +11,8 @@ import type { LoaderMmdModelData } from "./internalModelData.js";
 import type { MaterialTransparencyDiagnostic, TextureLoadDiagnostic } from "./materials.js";
 import type { LoaderPerformanceMeasure } from "./performance.js";
 import { MMD_SELF_SHADOW_LAYER } from "./shadow.js";
-import { createSurfaceMorphSync } from "./surface-morphs.js";
+import { createMmdMaterialMorphSync } from "./material/material-morph.js";
+import { createUvMorphSync } from "./uv-morphs.js";
 import type { ModelSource, ModelSourceDiagnostic } from "./modelSource.js";
 import {
   mmdMaterialCastsSelfShadow,
@@ -90,7 +91,7 @@ export interface ThreeMmdModel {
   updateAsync(seconds: number, options?: MmdRuntimeAsyncEvaluateOptions): Promise<MmdFrameState>;
 }
 
-export function createThreeMmdModel({ runtime, morphs, ...options }: {
+export function createThreeMmdModel({ runtime, morphs = [], ...options }: {
   readonly mesh: THREE.SkinnedMesh;
   readonly runtime: MmdRuntime;
   readonly source: ThreeMmdModelSourceDescriptor;
@@ -100,7 +101,7 @@ export function createThreeMmdModel({ runtime, morphs, ...options }: {
   readonly materialDiagnostics: readonly MaterialTransparencyDiagnostic[];
   readonly performanceDiagnostics: readonly LoaderPerformanceMeasure[];
   readonly materials: readonly LoaderMmdModelData["materials"][number][];
-  readonly morphs: LoaderMmdModelData["morphs"];
+  readonly morphs?: LoaderMmdModelData["morphs"];
   readonly outlines: boolean;
   readonly renderOrderProxies: boolean;
 } & Pick<ThreeMmdModel, "metadata" | "bones" | "rigidBodies" | "joints">): ThreeMmdModel {
@@ -141,9 +142,19 @@ export function createThreeMmdModel({ runtime, morphs, ...options }: {
   object.name = options.mesh.name;
   object.add(options.mesh, ...bodyMeshes, ...renderOrderMeshes, ...outlineMeshes);
   const runtimeTickOptions: MutableMmdRuntimeTickOptions = { mesh: object };
-  const syncSurface = createSurfaceMorphSync(
-    options.mesh, bodyMeshes, renderOrderMeshes, outlineMeshes, options.materials, morphs
+  const syncMaterialMorphs = createMmdMaterialMorphSync(
+    options.mesh,
+    options.materials,
+    morphs,
+    renderOrderMeshes,
+    outlineMeshes
   );
+  const syncUvMorphs = createUvMorphSync(options.mesh, bodyMeshes, morphs);
+  const syncMorphsAfter = (state: MmdFrameState): MmdFrameState => {
+    syncMaterialMorphs?.();
+    syncUvMorphs?.();
+    return state;
+  };
   return {
     root: object,
     get object() {
@@ -187,26 +198,21 @@ export function createThreeMmdModel({ runtime, morphs, ...options }: {
       runtimeTickOptions.physics = updateOptions?.physics;
       runtimeTickOptions.ik = updateOptions?.ik;
       runtimeTickOptions.morphOverrides = updateOptions?.morphOverrides;
-      const state = runtime.tick(seconds, runtimeTickOptions);
-      syncSurface?.();
-      return state;
+      return syncMorphsAfter(runtime.tick(seconds, runtimeTickOptions));
     },
     updateAsync(seconds, updateOptions) {
       runtimeTickOptions.physics = updateOptions?.physics;
       runtimeTickOptions.ik = updateOptions?.ik;
       runtimeTickOptions.morphOverrides = updateOptions?.morphOverrides;
-      if (runtime.tickAsync) {
-        const pending = runtime.tickAsync(seconds, {
+      const tickAsync = runtime.tickAsync;
+      if (tickAsync) {
+        const pending = tickAsync.call(runtime, seconds, {
           ...runtimeTickOptions,
           signal: updateOptions?.signal
         });
-        return syncSurface ? pending.then((state) => {
-          syncSurface();
-          return state;
-        }) : pending;
+        return syncMaterialMorphs || syncUvMorphs ? pending.then(syncMorphsAfter) : pending;
       }
-      const state = runtime.tick(seconds, runtimeTickOptions);
-      syncSurface?.();
+      const state = syncMorphsAfter(runtime.tick(seconds, runtimeTickOptions));
       return Promise.resolve({
         seconds: state.seconds,
         frame: state.frame,
