@@ -190,7 +190,11 @@ export class MmdRuntimeWorkerPool {
     slot.worker = worker;
     slot.dead = false;
     slot.generation += 1;
+    const generation = slot.generation;
     slot.onMessage = (event) => {
+      if (slot.dead || slot.generation !== generation) {
+        return;
+      }
       const candidate =
         event && typeof event === "object" && "data" in event
           ? (event as { readonly data: unknown }).data
@@ -218,10 +222,14 @@ export class MmdRuntimeWorkerPool {
       }
     };
     slot.onError = (error) => {
-      this.failSlot(slot, error);
+      if (slot.generation === generation) {
+        this.failSlot(slot, error);
+      }
     };
     slot.onExit = (code) => {
-      this.failSlot(slot, new Error(`MMD runtime worker exited with code ${String(code)}`));
+      if (slot.generation === generation) {
+        this.failSlot(slot, new Error(`MMD runtime worker exited with code ${String(code)}`));
+      }
     };
     attachPhysicalWorker(worker, slot);
   }
@@ -230,14 +238,16 @@ export class MmdRuntimeWorkerPool {
     if (slot.dead) {
       return;
     }
+    // A failure callback can synchronously acquire a replacement in this slot.
     slot.dead = true;
+    const worker = slot.worker;
+    slot.worker = undefined;
     const leases = Array.from(slot.leases);
+    slot.leases.clear();
+    terminateWorker(worker);
     for (const lease of leases) {
       lease.crash(error);
     }
-    slot.leases.clear();
-    terminateWorker(slot.worker);
-    slot.worker = undefined;
   }
 }
 
@@ -457,7 +467,7 @@ class Lease implements MutableLease, MmdRuntimeWorkerLease {
     if (this.disposed) {
       return;
     }
-    if (!this.workerReleased() && !this.slot.dead) {
+    if (!this.slot.dead && this.slot.generation === this.generation) {
       this.worker.postMessage({ type: "dispose" });
     }
     this.release();
@@ -474,10 +484,6 @@ class Lease implements MutableLease, MmdRuntimeWorkerLease {
   crash(error: unknown): void {
     this.worker.crash(error);
     this.disposed = true;
-  }
-
-  private workerReleased(): boolean {
-    return this.disposed;
   }
 }
 

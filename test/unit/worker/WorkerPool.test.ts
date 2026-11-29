@@ -129,6 +129,36 @@ describe("MMD runtime worker pool", () => {
     slot1Lease.release();
   });
 
+  it.each([false, true])("keeps the replacement alive after old worker exit (reentrant acquire: %s)", (reentrant) => {
+    const workers: FakePhysicalWorker[] = [];
+    const pool = createPool(1, workers);
+    const context = {} as never;
+    const retired = pool.acquire(context);
+    let replacement: ReturnType<typeof pool.acquire> | undefined;
+    if (reentrant) {
+      retired.worker.on?.("error", () => {
+        replacement = pool.acquire(context);
+        retired.dispose();
+      });
+    }
+
+    workers[0]?.crash(new Error("first worker failed"));
+    const live = replacement ?? pool.acquire(context);
+    expect(live.generation).toBe(retired.generation + 1);
+    expect(workers[0]?.terminateCount).toBe(1);
+    expect(workers[0]?.commandTypes).not.toContain("dispose");
+
+    const events: MmdRuntimeWorkerEvent[] = [];
+    live.worker.on?.("message", (event) => events.push(event));
+    workers[0]?.exit(1);
+    workers[0]?.emit({ type: "ready", epoch: 9 });
+    workers[1]?.emit({ runtimeId: live.runtimeId, event: { type: "ready", epoch: 0 } });
+    expect(pool.activeLeaseCount()).toBe(1);
+    expect(workers[1]?.terminateCount).toBe(0);
+    expect(events).toEqual([{ type: "ready", epoch: 0 }]);
+    pool.dispose();
+  });
+
   it("terminates every physical worker when the pool is disposed", () => {
     const workers: FakePhysicalWorker[] = [];
     const pool = createPool(2, workers);
@@ -194,6 +224,7 @@ class FakePhysicalWorker implements MmdRuntimeWorkerLike {
   terminateCount = 0;
   private messageListener: ((event: MmdRuntimeWorkerEvent) => void) | undefined;
   private errorListener: ((error: unknown) => void) | undefined;
+  private exitListener: ((code: unknown) => void) | undefined;
 
   postMessage(message: MmdRuntimeWorkerCommandEnvelope | MmdRuntimeWorkerCommand): void {
     if ("runtimeId" in message) {
@@ -208,6 +239,8 @@ class FakePhysicalWorker implements MmdRuntimeWorkerLike {
       this.messageListener = listener;
     } else if (type === "error") {
       this.errorListener = listener as unknown as (error: unknown) => void;
+    } else if (type === "exit") {
+      this.exitListener = listener as unknown as (code: unknown) => void;
     }
   }
 
@@ -216,6 +249,8 @@ class FakePhysicalWorker implements MmdRuntimeWorkerLike {
       this.messageListener = undefined;
     } else if (type === "error") {
       this.errorListener = undefined;
+    } else if (type === "exit") {
+      this.exitListener = undefined;
     }
   }
 
@@ -223,11 +258,15 @@ class FakePhysicalWorker implements MmdRuntimeWorkerLike {
     this.terminateCount += 1;
   }
 
-  emit(envelope: MmdRuntimeWorkerEventEnvelope): void {
+  emit(envelope: MmdRuntimeWorkerEventEnvelope | MmdRuntimeWorkerEvent): void {
     this.messageListener?.(envelope as unknown as MmdRuntimeWorkerEvent);
   }
 
   crash(error: unknown): void {
     this.errorListener?.(error);
+  }
+
+  exit(code: number): void {
+    this.exitListener?.(code);
   }
 }

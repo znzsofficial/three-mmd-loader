@@ -10,6 +10,7 @@ import type {
 } from "../runtime/types.js";
 import type { MmdAnimation, MmdCameraState, MmdLightState } from "../parser/model/modelTypes.js";
 import type * as THREE from "three";
+import { syncMorphSplitTargetInfluences } from "../runtime/morphSplitSync.js";
 import { sampleMmdCameraTrackInto, sampleMmdLightTrackInto } from "../runtime/sceneTrackSampling.js";
 import type { ThreeMmdRuntimeFactoryContext } from "../three/index.js";
 import {
@@ -21,7 +22,7 @@ import type {
   MmdRuntimeWorkerCommand,
   MmdRuntimeWorkerEvent
 } from "./messages.js";
-import { serializeMmdRuntimeModelDescriptor } from "./modelDescriptor.js";
+import { serializeMmdRuntimeModelDescriptor, type MmdRuntimeBoneDescriptor } from "./modelDescriptor.js";
 import type { MmdRuntimePoseBuffer } from "./protocol.js";
 import {
   createMmdRuntimeSharedPoseReadBuffer,
@@ -45,6 +46,8 @@ interface MutableFrameState {
   frame: number;
   frameRate: number;
 }
+
+type BoneLocalPose = Pick<MmdRuntimeBoneDescriptor, "position" | "quaternion">;
 
 interface MutableWorkerCommand {
   type: "setAnimation" | "tick" | "seek" | "resetPose" | "clearAnimation";
@@ -134,6 +137,7 @@ export class WorkerMmdRuntime implements MmdRuntime {
   private readonly settledRequests = new Map<number, SettledRequest>();
   private readonly readyWaiters: ReadyWaiter[] = [];
   private fallbackRuntime: DefaultMmdRuntime | undefined;
+  private fallbackBindPose: readonly BoneLocalPose[] | undefined;
   private readonly inlineFallbackAllowed: boolean;
   private failed = false;
   private animation: MmdAnimation | undefined;
@@ -158,6 +162,21 @@ export class WorkerMmdRuntime implements MmdRuntime {
       (this.runtimeOptions.physics !== "external" || this.runtimeOptions.physicsBackend !== undefined);
     this.fallbackCallback = options.onFallback;
     this.applyScratch = createMmdRuntimePoseApplyScratch(this.mesh);
+    const sharedMemory = resolveSharedMemoryMode(options.sharedMemory ?? "auto");
+    const descriptor = serializeMmdRuntimeModelDescriptor(this.mesh);
+    if (this.inlineFallbackAllowed) {
+      this.fallbackBindPose = descriptor.bones.map(({ position, quaternion }) => ({ position, quaternion }));
+    }
+    this.sharedPoseSlots = sharedMemory
+      ? createMmdRuntimeSharedPoseSlots(descriptor.bones.length, descriptor.morphCount)
+      : undefined;
+    this.sharedPoseReadBuffer = sharedMemory
+      ? createMmdRuntimeSharedPoseReadBuffer(descriptor.bones.length, descriptor.morphCount)
+      : undefined;
+    this.frameStateScratch.frameRate = this.runtimeOptions.frameRate ?? 30;
+    this.frameStateScratch.seconds = this.runtimeOptions.initialSeconds ?? 0;
+    this.frameStateScratch.frame = this.frameStateScratch.seconds * this.frameStateScratch.frameRate;
+
     this.poolLease = options.pool?.acquire(
       context,
       options.workerFactory as MmdRuntimeWorkerPhysicalFactory | undefined
@@ -167,25 +186,28 @@ export class WorkerMmdRuntime implements MmdRuntime {
     if (!this.worker) {
       throw new Error("MMD runtime worker is unavailable");
     }
-    this.attachWorker(this.worker);
-    const descriptor = serializeMmdRuntimeModelDescriptor(this.mesh);
-    const sharedMemory = resolveSharedMemoryMode(options.sharedMemory ?? "auto");
-    this.sharedPoseSlots = sharedMemory
-      ? createMmdRuntimeSharedPoseSlots(descriptor.bones.length, descriptor.morphCount)
-      : undefined;
-    this.sharedPoseReadBuffer = sharedMemory
-      ? createMmdRuntimeSharedPoseReadBuffer(descriptor.bones.length, descriptor.morphCount)
-      : undefined;
-    this.worker.postMessage({
-      type: "init",
-      descriptor,
-      runtimeOptions: workerRuntimeOptions(this.runtimeOptions),
-      sharedPoseSlots: this.sharedPoseSlots,
-      externalPhysics: options.externalPhysics
-    });
-    this.frameStateScratch.frameRate = this.runtimeOptions.frameRate ?? 30;
-    this.frameStateScratch.seconds = this.runtimeOptions.initialSeconds ?? 0;
-    this.frameStateScratch.frame = this.frameStateScratch.seconds * this.frameStateScratch.frameRate;
+    try {
+      this.attachWorker(this.worker);
+      this.worker.postMessage({
+        type: "init",
+        descriptor,
+        runtimeOptions: workerRuntimeOptions(this.runtimeOptions),
+        sharedPoseSlots: this.sharedPoseSlots,
+        externalPhysics: options.externalPhysics
+      });
+    } catch (error) {
+      // A synchronous postMessage failure did not submit init to the worker.
+      try {
+        this.detachWorker();
+      } finally {
+        if (this.poolLease) {
+          this.poolLease.release();
+        } else {
+          void this.worker.terminate?.();
+        }
+      }
+      throw error;
+    }
   }
 
   poseAgeSeconds(): number {
@@ -225,7 +247,7 @@ export class WorkerMmdRuntime implements MmdRuntime {
     this.cameraFrameHint.index = 0;
     this.bumpEpoch();
     if (this.fallbackRuntime) {
-      this.fallbackRuntime.setAnimation(animation, this.mesh);
+      this.bindFallbackAnimation(this.fallbackRuntime, animation);
       return;
     }
     this.setAnimationCommand.epoch = this.currentEpoch;
@@ -405,9 +427,15 @@ export class WorkerMmdRuntime implements MmdRuntime {
     const disposeError = new Error("MMD runtime worker is disposed");
     this.rejectSettledRequests(disposeError);
     this.rejectReadyWaiters(disposeError);
+    this.fallbackBindPose = undefined;
     if (this.fallbackRuntime) {
       this.fallbackRuntime.clearAnimation();
-    } else if (!this.poolLease) {
+      return;
+    }
+    if (this.failed) {
+      return;
+    }
+    if (!this.poolLease) {
       this.worker.postMessage({ type: "dispose" });
     }
     this.poolLease?.dispose();
@@ -418,7 +446,7 @@ export class WorkerMmdRuntime implements MmdRuntime {
   }
 
   private handleEvent(event: MmdRuntimeWorkerEvent): void {
-    if (this.disposed) {
+    if (this.disposed || this.failureError) {
       return;
     }
     if (event.type === "ready") {
@@ -501,28 +529,65 @@ export class WorkerMmdRuntime implements MmdRuntime {
   }
 
   private activateFallback(error: unknown): void {
-    if (this.disposed || this.fallbackRuntime || this.failed) {
+    if (this.disposed || this.failureError) {
       return;
     }
     const failureError = normalizeError(error, "MMD runtime worker failed");
     this.failureError = failureError;
     this.rejectSettledRequests(failureError);
     this.rejectReadyWaiters(failureError);
-    if (this.inlineFallbackAllowed) {
-      this.fallbackRuntime = new DefaultMmdRuntime(this.runtimeOptions);
-      if (this.animation) {
-        this.fallbackRuntime.setAnimation(this.animation, this.mesh);
-      }
-    } else {
-      this.failed = true;
-    }
     this.ready = false;
+    try {
+      if (this.inlineFallbackAllowed) {
+        const runtime = new DefaultMmdRuntime(this.runtimeOptions);
+        this.fallbackRuntime = runtime;
+        runtime.seek(this.frameStateScratch.seconds);
+        if (this.animation) {
+          this.bindFallbackPreservingPose(runtime, this.animation);
+        }
+      } else {
+        this.failed = true;
+      }
+    } finally {
+      this.detachWorker();
+      if (this.poolLease) {
+        this.poolLease.dispose();
+      } else {
+        void this.worker.terminate?.();
+      }
+    }
     this.onFallback(error);
-    this.detachWorker();
-    if (this.poolLease) {
-      this.poolLease.dispose();
-    } else {
-      void this.worker.terminate?.();
+  }
+
+  private bindFallbackAnimation(runtime: DefaultMmdRuntime, animation: MmdAnimation): void {
+    if (this.fallbackBindPose) {
+      // setAnimation captures the mesh's current bone locals as the rest pose on its first bind.
+      restoreBoneLocalPose(this.mesh.skeleton.bones, this.fallbackBindPose);
+    }
+    runtime.setAnimation(animation, this.mesh);
+    this.fallbackBindPose = undefined;
+  }
+
+  private bindFallbackPreservingPose(runtime: DefaultMmdRuntime, animation: MmdAnimation): void {
+    const { skeleton, morphTargetInfluences } = this.mesh;
+    const displayedBones = skeleton.bones.map<BoneLocalPose>(({ position, quaternion }) => ({
+      position: [position.x, position.y, position.z],
+      quaternion: [quaternion.x, quaternion.y, quaternion.z, quaternion.w]
+    }));
+    const displayedMorphs = morphTargetInfluences?.slice();
+    try {
+      this.bindFallbackAnimation(runtime, animation);
+    } finally {
+      // Keep the last complete frame visible until the first explicit inline evaluation.
+      restoreBoneLocalPose(skeleton.bones, displayedBones);
+      if (morphTargetInfluences && displayedMorphs) {
+        for (let index = 0; index < displayedMorphs.length; index += 1) {
+          morphTargetInfluences[index] = displayedMorphs[index];
+        }
+        syncMorphSplitTargetInfluences(this.mesh);
+      }
+      this.mesh.updateWorldMatrix(false, true);
+      skeleton.update();
     }
   }
 
@@ -678,6 +743,16 @@ interface MutableEvaluateOptions {
 
 interface MutableFallbackTickOptions extends MutableEvaluateOptions {
   mesh: THREE.Object3D;
+}
+
+function restoreBoneLocalPose(bones: readonly THREE.Bone[], pose: readonly BoneLocalPose[]): void {
+  for (let index = 0; index < pose.length; index += 1) {
+    const bone = bones[index];
+    if (bone) {
+      bone.position.fromArray(pose[index].position);
+      bone.quaternion.fromArray(pose[index].quaternion);
+    }
+  }
 }
 
 function isObject3D(value: unknown): value is THREE.Object3D {

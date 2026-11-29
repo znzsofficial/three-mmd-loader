@@ -1,22 +1,26 @@
 import { readFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
 import { Worker } from "node:worker_threads";
 import { resolve } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
 import { ThreeMmdLoader } from "../../../src/index.js";
+import type { MmdAnimation } from "../../../src/parser/index.js";
 import { DefaultMmdRuntime } from "../../../src/runtime/index.js";
-import { createMmdRuntimePoseBuffer } from "../../../src/worker/protocol.js";
+import { captureMmdRuntimePoseInto, createMmdRuntimePoseBuffer } from "../../../src/worker/protocol.js";
+import type { ThreeMmdModel, ThreeMmdRuntimeFactoryContext } from "../../../src/three/index.js";
 import {
   acquireMmdRuntimeSharedPoseWriteSlot,
   publishMmdRuntimeSharedPose
 } from "../../../src/worker/sharedPose.js";
 import {
   createWorkerMmdRuntimeFactory,
+  MmdRuntimeWorkerPool,
+  WorkerMmdRuntime,
   type MmdRuntimeWorkerEvent,
   type MmdRuntimeWorkerCommand,
-  type MmdRuntimeWorkerLike,
-  type WorkerMmdRuntime
+  type MmdRuntimeWorkerLike
 } from "../../../src/worker/index.js";
 
 describe("WorkerMmdRuntime", () => {
@@ -268,6 +272,55 @@ describe("WorkerMmdRuntime", () => {
     expect(model.runtime).toBeInstanceOf(DefaultMmdRuntime);
   });
 
+  it.each(["isolation check", "init clone"])("releases startup ownership after a failed %s", async (failure) => {
+    vi.stubGlobal("crossOriginIsolated", false);
+    const transport = new ManualWorker();
+    const workerFactory = vi.fn(() => transport);
+    const pool = new MmdRuntimeWorkerPool({ size: 1, workerFactory });
+    const invalidConfig = { kind: "custom-bullet-mmd" as const, unclonable: () => {} };
+    const observedLeases: number[] = [];
+    const failing = createWorkerMmdRuntimeFactory({
+      pool,
+      sharedMemory: failure === "isolation check" ? "required" : "disabled",
+      externalPhysics: failure === "init clone" ? invalidConfig : undefined,
+      onFallback: () => observedLeases.push(pool.activeLeaseCount())
+    });
+    try {
+      const bytes = await readFile(resolve("test/fixtures/test_1bone_cube.pmx"));
+      const model = await new ThreeMmdLoader({ runtimeFactory: failing }).loadModel(bytes);
+      expect(model.runtime).toBeInstanceOf(DefaultMmdRuntime);
+      expect(observedLeases).toEqual([0]);
+      expect(workerFactory).toHaveBeenCalledTimes(failure === "isolation check" ? 0 : 1);
+
+      const working = createWorkerMmdRuntimeFactory({ pool, sharedMemory: "disabled", fallback: false });
+      const replacement = await new ThreeMmdLoader({ runtimeFactory: working }).loadModel(bytes);
+      expect((replacement.runtime as WorkerMmdRuntime).workerReady()).toBe(true);
+      expect(pool.activeLeaseCount()).toBe(1);
+      expect(workerFactory).toHaveBeenCalledTimes(1);
+      (replacement.runtime as WorkerMmdRuntime).dispose();
+    } finally {
+      pool.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("removes direct Worker listeners when posting init throws", async () => {
+    const transport = new class extends EventEmitter implements MmdRuntimeWorkerLike {
+      terminate = vi.fn();
+      postMessage(): never {
+        throw new Error("init could not be sent");
+      }
+    }();
+    const loader = new ThreeMmdLoader({ runtimeFactory: (context) => {
+      expect(() => new WorkerMmdRuntime(context, { workerFactory: () => transport })).toThrow("init could not be sent");
+      return new DefaultMmdRuntime();
+    } });
+    await loader.loadModel(await readFile(resolve("test/fixtures/test_1bone_cube.pmx")));
+    expect(transport.listenerCount("message")).toBe(0);
+    expect(transport.listenerCount("error")).toBe(0);
+    expect(transport.terminate).toHaveBeenCalledOnce();
+  });
+
   it("switches to inline runtime after a worker crash and preserves animation binding", async () => {
     let transport: CrashableWorker | undefined;
     const loader = new ThreeMmdLoader({
@@ -292,6 +345,67 @@ describe("WorkerMmdRuntime", () => {
     expect(runtime.workerReady()).toBe(false);
     expect(runtime.poseAgeSeconds()).toBe(0);
     runtime.dispose();
+  });
+
+  it("preserves the displayed frame and rebinds from the original rest pose on inline fallback", async () => {
+    const transport = new ManualWorker();
+    const workerFactory = vi.fn(() => transport);
+    const pool = new MmdRuntimeWorkerPool({ size: 1, workerFactory });
+    const worker = createWorkerMmdRuntimeFactory({ pool, sharedMemory: "disabled" });
+    const loader = new ThreeMmdLoader({ runtimeFactory: (context) => worker(addBoneMorph(context)) });
+    try {
+      const bytes = await readFile(resolve("test/fixtures/test_append_bone.pmx"));
+      const motion = await loader.loadAnimation(await readFile(resolve("test/fixtures/test_append_bone.vmd")));
+      const actor = await loader.loadModel(bytes);
+      const control = await new ThreeMmdLoader({ runtimeFactory: (context) => {
+        addBoneMorph(context);
+        return new DefaultMmdRuntime();
+      } }).loadModel(bytes);
+      const animation: MmdAnimation = {
+        ...motion.animation,
+        lightFrames: [
+          { frame: 0, color: [0, 0, 0], direction: [0, -1, 0] },
+          { frame: 18, color: [1, 0, 0], direction: [0, -1, 0] }
+        ]
+      };
+      actor.setAnimation(animation);
+      control.setAnimation(animation);
+      const options = { physics: false, morphOverrides: { indices: Uint32Array.of(0), weights: Float32Array.of(0.75) } };
+      const controlState = control.update(0.6, options);
+      const original = actor.updateAsync(0.6, options);
+      const tick = transport.lastSettledTick();
+      if (!tick?.requestId) {
+        throw new Error("Expected an exact worker tick before fallback");
+      }
+      const pose = createMmdRuntimePoseBuffer(control.mesh.skeleton.bones.length, 1);
+      captureMmdRuntimePoseInto(control.mesh, controlState, 1, 3, pose);
+      transport.emit({ type: "pose", pose, requestId: tick.requestId });
+      const displayedState = await original;
+      const displayedPose = displayedValues(actor);
+      expect(actor.mesh.morphTargetInfluences?.[0]).toBe(0.75);
+
+      transport.emit({ type: "error", message: "logical runtime failed" });
+      expect(pool.activeLeaseCount()).toBe(0);
+      expect(actor.runtime.frameState()).toEqual(displayedState);
+      expect(actor.runtime.lightState()?.color).toEqual([1, 0, 0]);
+      expect(displayedValues(actor)).toEqual(displayedPose);
+      await expect(actor.updateAsync(0.6, options)).resolves.toEqual(displayedState);
+      expectPoseCloseTo(actor, control);
+      actor.update(0.9, { physics: false });
+      control.update(0.9, { physics: false });
+      expectPoseCloseTo(actor, control);
+      expect(actor.mesh.morphTargetInfluences?.[0]).toBe(0);
+
+      const replacement = await loader.loadModel(bytes);
+      expect(pool.activeLeaseCount()).toBe(1);
+      expect(workerFactory).toHaveBeenCalledOnce();
+      expect((replacement.runtime as WorkerMmdRuntime).workerReady()).toBe(true);
+      (actor.runtime as WorkerMmdRuntime).dispose();
+      expect(pool.activeLeaseCount()).toBe(1);
+      (replacement.runtime as WorkerMmdRuntime).dispose();
+    } finally {
+      pool.dispose();
+    }
   });
 
   it("does not inline-fallback after a worker crash when fallback is disabled", async () => {
@@ -430,6 +544,34 @@ describe("WorkerMmdRuntime", () => {
     }
   });
 });
+
+function addBoneMorph(context: ThreeMmdRuntimeFactoryContext): ThreeMmdRuntimeFactoryContext {
+  context.mesh.morphTargetDictionary = { shape: 0 };
+  context.mesh.morphTargetInfluences = [0];
+  context.mesh.userData.mmdMorphs = [{
+    type: "bone",
+    boneOffsets: [{ boneIndex: 0, translation: [0, 1, 0], rotation: [0, 0, 0, 1] }]
+  }];
+  return context;
+}
+
+function displayedValues(model: ThreeMmdModel): number[] {
+  return [
+    ...model.mesh.skeleton.bones.flatMap((bone) => [
+      ...bone.position.toArray(), ...bone.quaternion.toArray(), ...bone.matrixWorld.elements
+    ]),
+    ...(model.mesh.morphTargetInfluences ?? [])
+  ];
+}
+
+function expectPoseCloseTo(actualModel: ThreeMmdModel, expectedModel: ThreeMmdModel): void {
+  const actual = displayedValues(actualModel);
+  const expected = displayedValues(expectedModel);
+  expect(actual).toHaveLength(expected.length);
+  for (let index = 0; index < actual.length; index += 1) {
+    expect(actual[index]).toBeCloseTo(expected[index], 6);
+  }
+}
 
 class CrashableWorker implements MmdRuntimeWorkerLike {
   private errorListener: ((error: unknown) => void) | undefined;
