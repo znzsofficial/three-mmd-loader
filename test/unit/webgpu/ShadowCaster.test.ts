@@ -51,7 +51,8 @@ describe("TSL shadow caster", () => {
     if (!proxy) throw new Error("Expected a reference caster");
     const casters = proxy.material as THREE.NodeMaterial[];
     const referenceCaster = casters.find(material => material.userData.mmdReferenceShadowSource === surfaces[0]);
-    expect(referenceCaster?.maskShadowNode).toBe(surfaces[0].maskShadowNode);
+    if (!referenceCaster) throw new Error("Expected the SubTexture reference slot");
+    expect(referenceCaster.maskShadowNode).toBe(surfaces[0].maskShadowNode);
     expect(proxy.geometry.getAttribute("uv1")).toBe(geometry.getAttribute("uv1"));
 
     const renderer = new THREE.WebGPURenderer({ canvas: { width: 1, height: 1 } as HTMLCanvasElement });
@@ -79,7 +80,9 @@ describe("TSL shadow caster", () => {
       builder.build();
       draw.onAfterRender(stub, scene, camera, draw.geometry, material, group);
       expect(scene.overrideMaterial).toBe(override);
-      return { material, fragment: builder.fragmentShader!, vertex: builder.vertexShader! };
+      const { fragmentShader: fragment, vertexShader: vertex } = builder;
+      if (!fragment || !vertex) throw new Error("Expected both shadow shader stages");
+      return { material, fragment, vertex };
     };
     const first = inspect(mesh, surfaces[0]);
     expect(first.fragment).toContain("discard");
@@ -95,7 +98,7 @@ describe("TSL shadow caster", () => {
     expect(moved.material).toBe(first.material);
     expect(moved.material.customProgramCacheKey()).not.toBe(key);
     expect(moved.vertex).toContain("0.125");
-    expect(inspect(proxy, referenceCaster!).vertex).toContain("0.125");
+    expect(inspect(proxy, referenceCaster).vertex).toContain("0.125");
     const dispose = vi.spyOn(first.material, "dispose");
     override.dispose();
     expect(dispose).toHaveBeenCalledOnce();

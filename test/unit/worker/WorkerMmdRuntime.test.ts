@@ -156,9 +156,12 @@ describe("WorkerMmdRuntime", () => {
         expect(transport.recycleCount + transport.sharedReleaseCount).toBe(2);
 
         const overtaken = model.updateAsync(0.6);
-        const overtakenTick = transport.lastSettledTick()!;
+        const overtakenTick = transport.lastSettledTick();
         const latest = model.updateAsync(0.7);
-        const latestTick = transport.lastSettledTick()!;
+        const latestTick = transport.lastSettledTick();
+        if (!overtakenTick?.requestId || !latestTick?.requestId) {
+          throw new Error("Expected two concurrent settled worker ticks");
+        }
         deliver(latestTick, 4);
         await expect(latest).resolves.toMatchObject({ seconds: 0.7 });
         const rejected = expect(overtaken).rejects.toThrow("superseded");
