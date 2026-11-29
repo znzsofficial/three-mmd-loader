@@ -2,7 +2,7 @@ import type { MaterialRuntimeState } from "../parser/model/modelTypes.js";
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
 
-import { mmdMaterialDepthWrite, mmdMaterialSuppressesColorAtAlpha } from "../three/material/material-metadata.js";
+import { MMD_ALPHA_ZERO_DISCARD_THRESHOLD, mmdMaterialDepthWrite, mmdMaterialSuppressesColorAtAlpha } from "../three/material/material-metadata.js";
 import { clampColor } from "../three/utils.js";
 
 /** @experimental */
@@ -132,8 +132,15 @@ export function createMmdTslToonMaterial(options: MmdTslMaterialCoreOptions = {}
   const diffuseTexel = diffuseSampler?.sample(TSL.uv());
   const nodes = createMmdTslColorNodes({ ...options, uniforms }, diffuseTexel);
   material.colorNode = nodes.color;
-  if (diffuseSampler) {
+  const hasSubTexture = options.sphereMap !== undefined && options.sphereMode === "subTexture";
+  if (hasSubTexture) {
+    material.transparent = true;
+    material.alphaTest = MMD_ALPHA_ZERO_DISCARD_THRESHOLD;
+    material.userData.mmdTslHasSubTexture = true;
+  }
+  if (diffuseSampler || hasSubTexture) {
     // Keep one editable binding for all samples of this slot, including opacity.
+    // Style relighting also needs the UV1 pigment; swapping diffuse never replaces it.
     material.userData.mmdTslDiffuse = { sampler: diffuseSampler, factor: nodes.texturedDiffuse };
   }
   type ScalarNode = { mul(node: THREE.Node): ScalarNode };
@@ -160,8 +167,7 @@ export function createMmdTslToonMaterial(options: MmdTslMaterialCoreOptions = {}
  * - "multiply": base scaled by a texture-factor-weighted mix toward the sampled sphere.
  * - "add": GoldenOracle full.fx and the MMD-generated baseline add the sampled sphere
  *   once, matching the WebGL injection's aggregated sphere weight.
- * - "subTexture": sphere replaces base, weighted by the sphere texture factor alpha.
- * - anything else (including "none"): base is returned unchanged.
+ * - otherwise: base is returned unchanged (SubTexture is folded into the PMX pigment).
  */
 function applySphereComposite(
   base: THREE.Node<"vec3">,
@@ -180,9 +186,7 @@ function applySphereComposite(
           compositeSphere.mul(sphereTextureFactor.rgb).mul(sphereTextureFactor.a),
           sphereTextureAddFactor
         ))
-      : sphereMode === "subTexture"
-        ? TSL.mix(base, compositeSphere, sphereTextureFactor.a)
-        : base;
+      : base;
 }
 
 /** @experimental */
@@ -240,8 +244,14 @@ function createMmdTslColorNodes(
         toonTextureAddFactor
       )
     : TSL.vec3(1, 1, 1);
-  // Match MMD's top-down image coordinates and the WebGL sphere-map path.
-  const sphereUv = mmdNormal.xy.mul(TSL.vec2(0.5, -0.5)).add(TSL.vec2(0.5, 0.5));
+  const sphereMode = options.sphereMap ? options.sphereMode : "none";
+  // PMX UV1 already holds the evaluated absolute coordinates, on CPU or sparse GPU storage.
+  // The authored V and texture upload orientation need no additional inversion.
+  const sphereUv = sphereMode === "subTexture"
+    ? TSL.Fn((builder) => builder.geometry.hasAttribute("uv1")
+        ? TSL.varying(TSL.attribute<"vec4">("uv1", "vec4").xy, "vMmdSubTextureUv")
+        : TSL.vec2(0))()
+    : mmdNormal.xy.mul(TSL.vec2(0.5, -0.5)).add(TSL.vec2(0.5, 0.5));
   const sphereTexel = options.sphereMap ? TSL.texture(options.sphereMap).sample(sphereUv) : undefined;
   const sampledSphere = sphereTexel ? sphereTexel.rgb : TSL.vec3(1, 1, 1);
   const diffuseTexture = diffuseTexel?.rgb ?? TSL.vec3(1, 1, 1);
@@ -261,19 +271,25 @@ function createMmdTslColorNodes(
     ? TSL.clamp(diffuse.mul(lightColor).add(ambient), 0, 1)
     : TSL.clamp(ambient.add(lambert.mul(diffuse).mul(lightColor)), 0, 1);
   // saba/GLSL order: mix(1, sample * mul.rgb, mul.a), then the add factor.
-  const texturedDiffuse = options.diffuseMap
+  const diffuseTint = options.diffuseMap
     ? applyTextureAddFactor(
         TSL.mix(TSL.vec3(1, 1, 1), compositeDiffuseTexture.mul(textureFactor.rgb), textureFactor.a),
         textureAddFactor
       )
     : TSL.vec3(1, 1, 1);
-  const sphereMode = options.sphereMap ? options.sphereMode : "none";
-  // nanoem model_color.hlsl: multiply and add sphere modes also scale alpha by the
-  // sphere texel alpha. Highlight spheres (white RGB, shape in alpha, black where
-  // alpha is 0) would otherwise darken the surface instead of fading out.
-  const sphereAlpha = sphereTexel && (sphereMode === "multiply" || sphereMode === "add")
+  // Only the original alpha channel affects coverage; morph factors tint RGB.
+  const sphereAlpha = sphereTexel && (sphereMode === "multiply" || sphereMode === "add" || sphereMode === "subTexture")
     ? sphereTexel.a
     : undefined;
+  // Mode 3 is a second RGBA layer, before toon and specular. Its RGB uses
+  // both PMX morph controls (MME Basic/full.fx), independently of sampled alpha.
+  const texturedDiffuse = sphereMode === "subTexture"
+    ? diffuseTint.mul(TSL.mix(
+        TSL.vec3(1, 1, 1),
+        compositeSphere.mul(sphereTextureFactor.rgb).add(sphereTextureAddFactor.rgb),
+        sphereTextureFactor.a.add(sphereTextureAddFactor.a)
+      ))
+    : diffuseTint;
   const baseComposite = litBase.mul(texturedDiffuse);
   // MMD grades the complete base + sphere contribution with the toon ramp.
   const sphereComposite = applySphereComposite(baseComposite, sphereMode, compositeSphere, sphereTextureFactor, sphereTextureAddFactor).mul(toonMul);
@@ -421,7 +437,7 @@ export function syncMmdTslMaterialState(
   const suppressColor = mmdMaterialSuppressesColorAtAlpha(material.opacity, flags);
   const transparencyMode = materialUserData.mmdMaterial?.transparencyMode;
   const sourceRenderFlags = materialUserData.mmdTslSourceRenderFlags;
-  const usesAlphaBlend = transparencyMode === "alphaBlend";
+  const usesAlphaBlend = transparencyMode === "alphaBlend" || material.userData.mmdTslHasSubTexture === true;
   material.visible = material.opacity > 0 || suppressColor;
   material.colorWrite = !suppressColor;
   material.transparent = usesAlphaBlend || material.opacity < 1 || sourceRenderFlags?.transparent === true;
@@ -453,7 +469,7 @@ function createMmdTslMaterialUniforms(options: MmdTslMaterialCoreOptions): MmdTs
     lightDirection: (options.lightDirection ?? defaultLightDirection).clone(),
     shadowTint: vectorFromTuple(options.shadowTint ?? [1, 1, 1]),
     textureFactor: vector4FromTuple(options.textureFactor ?? [1, 1, 1, 1]),
-    sphereTextureFactor: vector4FromTuple(options.sphereTextureFactor ?? [0, 0, 0, 0]),
+    sphereTextureFactor: vector4FromTuple(options.sphereTextureFactor ?? (options.sphereMode === "subTexture" ? [1, 1, 1, 1] : [0, 0, 0, 0])),
     toonTextureFactor: vector4FromTuple(options.toonTextureFactor ?? [1, 1, 1, 1]),
     dedicatedShadowEnabled: TSL.uniform(0, "float") as unknown as ReturnType<typeof TSL.float> & { value: number }
   };

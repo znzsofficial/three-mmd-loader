@@ -22,7 +22,8 @@ import {
 } from "./material/material-metadata.js";
 import {
   createMmdMaterialRenderOrderMeshes as createMmdMaterialRenderOrderMeshesInternal,
-  createMmdOutlineMeshes as createMmdOutlineMeshesInternal
+  createMmdOutlineMeshes as createMmdOutlineMeshesInternal,
+  findMmdMorphActivatedOutlineSlots
 } from "./outline.js";
 import { type ThreeMmdCoreDiagnostic, warnDeprecatedApi } from "./loader-options.js";
 import { type ThreeMmdAnimation, unwrapThreeMmdAnimation } from "./loader-animation.js";
@@ -106,6 +107,15 @@ export function createThreeMmdModel({ runtime, morphs = [], ...options }: {
   readonly renderOrderProxies: boolean;
 } & Pick<ThreeMmdModel, "metadata" | "bones" | "rigidBodies" | "joints">): ThreeMmdModel {
   const bodyMeshes = readMorphSplitBodyMeshes(options.mesh);
+  const morphActivatedOutlineSlots = findMmdMorphActivatedOutlineSlots(options.materials, morphs);
+  if (morphActivatedOutlineSlots) {
+    // WebGPU attaches its outline groups later, including when no WebGL
+    // proxies were requested. Split WebGL bodies keep the same source slots.
+    options.mesh.userData.mmdMorphActivatedOutlineSlots = morphActivatedOutlineSlots;
+    for (const mesh of bodyMeshes) {
+      mesh.userData.mmdMorphActivatedOutlineSlots = morphActivatedOutlineSlots;
+    }
+  }
   const outlineSources = bodyMeshes.length > 0 ? bodyMeshes : [options.mesh];
   const outlineMeshes = options.outlines
     ? outlineSources.flatMap((mesh) =>

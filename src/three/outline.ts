@@ -1,4 +1,4 @@
-import type { MaterialInfo, MaterialRuntimeState } from "../parser/model/modelTypes.js";
+import type { MaterialInfo, MaterialRuntimeState, MorphData } from "../parser/model/modelTypes.js";
 import * as THREE from "three";
 
 import {
@@ -37,13 +37,52 @@ export interface MmdOutlineRenderOrderOptions {
   readonly renderOrderBase?: number;
 }
 
+export function findMmdMorphActivatedOutlineSlots(
+  materials: readonly MaterialInfo[],
+  morphs: readonly MorphData[]
+): readonly boolean[] | undefined {
+  const materialMorphs = morphs.filter((morph) => morph.materialOffsets?.length > 0);
+  if (materialMorphs.length === 0) return undefined;
+  const slots: boolean[] = [];
+  for (const [materialIndex, material] of materials.entries()) {
+    let hasWidth = material.edgeSize > 0;
+    let hasAlpha = clampColor(material.edgeColor[3]) > 0;
+    if (!material.flags.edge || (hasWidth && hasAlpha)) {
+      continue;
+    }
+    for (const morph of materialMorphs) {
+      // Multiplication cannot lift zero. Sum a morph's additive offsets for
+      // this slot before testing them; the offsets all share the same weight.
+      let widthDelta = 0;
+      let alphaDelta = 0;
+      for (const offset of morph.materialOffsets ?? []) {
+        if (offset.operation === "add" && (offset.materialIndex === -1 || offset.materialIndex === materialIndex)) {
+          widthDelta += offset.edgeSize;
+          alphaDelta += offset.edgeColor[3];
+        }
+      }
+      // Weights may be signed (e.g. a group morph). The evaluated per-frame
+      // state still decides whether both width and alpha are actually positive.
+      hasWidth ||= Number.isFinite(widthDelta) && widthDelta !== 0;
+      hasAlpha ||= Number.isFinite(alphaDelta) && alphaDelta !== 0;
+      if (hasWidth && hasAlpha) {
+        slots[materialIndex] = true;
+        break;
+      }
+    }
+  }
+  return slots.length > 0 ? slots : undefined;
+}
+
 export function createMmdOutlineMeshes(
   model: MmdOutlineModelSource,
   options: MmdOutlineOptions & MmdOutlineRenderOrderOptions = {}
 ): THREE.SkinnedMesh[] {
   const materialInfos = model.materials;
+  const morphActivatedSlots = model.mesh.userData.mmdMorphActivatedOutlineSlots as readonly boolean[] | undefined;
   if (
     !options.forceFallback &&
+    !morphActivatedSlots &&
     !materialInfos.some((material) => material.flags.edge && material.edgeSize > 0)
   ) {
     return [];
@@ -56,8 +95,13 @@ export function createMmdOutlineMeshes(
   const meshes: THREE.SkinnedMesh[] = [];
   for (let materialIndex = 0; materialIndex < materialInfos.length; materialIndex += 1) {
     const materialInfo = materialInfos[materialIndex];
-    const hasEdge = !!materialInfo?.flags.edge && materialInfo.edgeSize > 0;
-    if (!materialInfo || (!hasEdge && !options.forceFallback)) {
+    if (!materialInfo) {
+      continue;
+    }
+    const hasAuthoredWidth = materialInfo.flags.edge && materialInfo.edgeSize > 0;
+    const hasMorphActivatedEdge = materialInfo.flags.edge && morphActivatedSlots?.[materialIndex] === true;
+    const fallback = !hasAuthoredWidth && !!options.forceFallback;
+    if (!hasAuthoredWidth && !hasMorphActivatedEdge && !fallback) {
       continue;
     }
     const group = model.mesh.geometry.groups.find((item) => item.materialIndex === materialIndex);
@@ -68,7 +112,8 @@ export function createMmdOutlineMeshes(
       materialInfo,
       materialIndex,
       options,
-      hasVertexEdgeScale
+      hasVertexEdgeScale,
+      fallback
     );
     const outline = new MmdOutlineProxyMesh(model.mesh.geometry, outlineMaterial, group.start, group.count);
     outline.name = `${model.mesh.name || "mmd"} outline material ${materialIndex}`;
@@ -84,7 +129,7 @@ export function createMmdOutlineMeshes(
     outline.userData.mmdOutlineProxy = {
       sourceMaterialIndex: materialIndex,
       edgeSize: materialInfo.edgeSize,
-      fallback: !hasEdge && !!options.forceFallback,
+      fallback,
       start: group.start,
       count: group.count
     };
@@ -97,11 +142,13 @@ function createMmdOutlineMaterial(
   material: MaterialInfo,
   index: number,
   options: MmdOutlineOptions,
-  hasVertexEdgeScale: boolean
+  hasVertexEdgeScale: boolean,
+  fallback: boolean
 ): THREE.MeshBasicMaterial {
-  const hasEdge = material.flags.edge && material.edgeSize > 0;
   const suppressColor = mmdMaterialSuppressesColorAtAlpha(material.diffuse[3], material.flags);
-  const visible = !suppressColor && (hasEdge || !!options.forceFallback);
+  const outlineWidth = fallback ? 0.5 : Math.max(material.edgeSize, 0);
+  const alpha = fallback ? 1 : clampColor(material.edgeColor[3]);
+  const visible = !suppressColor && outlineWidth > 0 && alpha > 0;
   // Edge x texture-alpha policy (shading-note §12): real MMD 9.32 draws a FLAT,
   // texture-independent inverted-hull edge (saba mmd_edge.frag never samples the body
   // texture). Verified against the golden: the solid black edge shows THROUGH a cutout
@@ -116,15 +163,14 @@ function createMmdOutlineMaterial(
   // (verified: a DoubleSide hull regressed mmd-tga-regular-hair-alpha-opaque). The
   // both-face ramp quad still gets its black zero-alpha band because its triangles face
   // away from the camera, so the BackSide hull is what rasterises there.
-  const outlineWidth = mmdOutlineExpansionWidth(material, options, hasEdge);
   const parameters: THREE.MeshBasicMaterialParameters = {
-    color: hasEdge
-      ? new THREE.Color(material.edgeColor[0], material.edgeColor[1], material.edgeColor[2])
-      : new THREE.Color(options.fallbackColor ?? 0x05070a),
-    opacity: visible ? clampColor(hasEdge ? material.edgeColor[3] : 1) : 0,
+    color: fallback
+      ? new THREE.Color(options.fallbackColor ?? 0x05070a)
+      : new THREE.Color(material.edgeColor[0], material.edgeColor[1], material.edgeColor[2]),
+    opacity: suppressColor ? 0 : alpha,
     transparent: true,
     side: THREE.BackSide,
-    depthWrite: true,
+    depthWrite: visible,
     depthTest: true,
     polygonOffset: true,
     // The hull is shifted outlineWidth CSS pixels sideways, so at a given pixel
@@ -149,7 +195,7 @@ function createMmdOutlineMaterial(
     sourceMaterialIndex: index,
     alphaCutout: false,
     alphaTest: 0,
-    fallback: !hasEdge && !!options.forceFallback
+    fallback
   };
   return outlineMaterial;
 }
@@ -313,15 +359,6 @@ function updateMmdOutlineViewport(
   renderer.getCurrentViewport(currentViewport);
   target.set(currentViewport.z, currentViewport.w);
   pixelRatioUniform.value = renderer.getPixelRatio?.() || 1;
-}
-
-function mmdOutlineExpansionWidth(
-  material: MaterialInfo,
-  options: MmdOutlineOptions,
-  hasEdge: boolean
-): number {
-  const edgeSize = hasEdge ? material.edgeSize : options.forceFallback ? 0.5 : 0;
-  return Math.max(edgeSize, 0);
 }
 
 function mmdOutlinePolygonOffsetFactor(outlineWidth: number): number {
@@ -537,7 +574,7 @@ function syncMmdOutlineMaterialState(
   material.opacity = fallback ? material.opacity : alpha;
   material.transparent = true;
   material.visible = !suppressColor && (fallback || (state.edgeSize > 0 && alpha > 0));
-  material.depthWrite = true;
+  material.depthWrite = material.visible && material.opacity > 0;
   material.polygonOffsetFactor = mmdOutlinePolygonOffsetFactor(outlineWidth);
   if (!metadata) {
     metadata = {};

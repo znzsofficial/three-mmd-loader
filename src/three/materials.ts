@@ -126,21 +126,22 @@ export async function applyThreeMmdMaterialTextures(
       if (gradientMap) {
         material.gradientMap = gradientMap;
       }
-      if (options.geometry) {
-        const {
-          transparencyMode,
-          textureTransparencyMode,
-          morphAlphaTransparent,
-          diagnostic
-        } =
-          evaluateMmdDefaultMaterialTransparency(
+      const hasSubTexture = mmdMaterial.sphereMode === "subTexture" && sphereTexture !== undefined;
+      if (options.geometry || hasSubTexture) {
+        const evaluated = options.geometry
+          ? evaluateMmdDefaultMaterialTransparency(
             mmdMaterial,
             options.morphs ?? [],
             options.geometry,
             materialIndex,
             texture,
             { geometryAwareAlpha: options.geometryAwareAlpha, alphaTiles, localPngAlphaTiles: options.localPngAlphaTiles }
-          );
+          )
+          : undefined;
+        // UV1 animation can visit any alpha texel, regardless of the diffuse UV0 scan.
+        const baseMode = evaluated?.transparencyMode ?? mmdMaterialTransparencyMode(mmdMaterial, !!texture);
+        const transparencyMode = hasSubTexture ? "alphaBlend" : baseMode;
+        const cutoffMode = baseMode === "alphaTest" ? baseMode : transparencyMode;
         material.transparent = transparencyMode === "alphaBlend";
         material.depthWrite = mmdMaterialDepthWrite(transparencyMode);
         const suppressesColor = mmdMaterialSuppressesColorAtAlpha(
@@ -150,17 +151,18 @@ export async function applyThreeMmdMaterialTextures(
         material.colorWrite = !suppressesColor;
         // Color-suppressed materials (alpha 0 + shadow flags) must keep writing depth,
         // so they never get the zero-alpha discard.
-        material.alphaTest = suppressesColor ? 0 : mmdTransparencyModeAlphaTest(transparencyMode);
+        material.alphaTest = suppressesColor ? 0 : mmdTransparencyModeAlphaTest(cutoffMode);
         attachMmdMaterialMetadata(material, mmdMaterial, materialIndex, transparencyMode);
-        material.userData.mmdMaterial.textureTransparencyMode = textureTransparencyMode;
-        if (morphAlphaTransparent) {
+        material.userData.mmdMaterial.textureTransparencyMode = evaluated?.textureTransparencyMode;
+        if (evaluated?.morphAlphaTransparent) {
           material.userData.mmdMaterial.morphAlphaTransparent = true;
         }
-        if (materialDiagnostics) {
-          materialDiagnostics[materialIndex] = diagnostic;
+        if (materialDiagnostics && evaluated) {
+          materialDiagnostics[materialIndex] = { ...evaluated.diagnostic, finalTransparencyMode: transparencyMode };
         }
       }
       if (sphereTexture) {
+        if (hasSubTexture) material.userData.mmdSubTextureHasUv1 = options.geometry?.hasAttribute("uv1") === true;
         material.userData.mmdSphereTexture = sphereTexture;
         attachMmdSphereTexture(material, mmdMaterial.sphereMode, sphereTexture);
       }

@@ -118,7 +118,7 @@ export function createMmdTslMaterialFromSource(
   // MMD renders no-cull materials in one draw. Keep that contract if a material
   // morph later changes an initially opaque material into a transparent one.
   material.forceSinglePass = metadata.flags?.doubleSided === true && sourceMaterial.side === THREE.DoubleSide;
-  material.alphaTest = sourceMaterial.alphaTest;
+  material.alphaTest = sourceMaterial.alphaTest || (sourceMaterial.colorWrite ? material.alphaTest : 0);
   syncMmdTslMaterialState(material, createMaterialRuntimeStateForSource(sourceMaterial, metadata, textures.sphereMap));
   if (sourceMaterial.userData.mmdMaterialState) {
     // Share the evaluated material-morph state object; the pipeline re-syncs it per frame.
@@ -183,6 +183,7 @@ export function appendMmdTslOutlineGroups(
 ): number {
   const sdef = prepareMmdTslSdefGeometry(mesh);
   const materialList = Array.isArray(mesh.material) ? [...mesh.material] : [mesh.material];
+  const morphActivatedSlots = mesh.userData.mmdMorphActivatedOutlineSlots as readonly boolean[] | undefined;
   const bodyGroups = mesh.geometry.groups.map((group) => ({
     start: group.start,
     count: group.count,
@@ -195,7 +196,8 @@ export function appendMmdTslOutlineGroups(
       continue;
     }
     const metadata = readMmdMaterialMetadata(sourceMaterial);
-    if (!mmdMaterialHasVisibleOutline(metadata, options.forceOutlineGroups === true)) {
+    const hasMorphActivatedEdge = metadata.flags?.edge === true && morphActivatedSlots?.[group.materialIndex] === true;
+    if (!hasMorphActivatedEdge && !mmdMaterialHasVisibleOutline(metadata, options.forceOutlineGroups === true)) {
       continue;
     }
     const outlineMaterial = createMmdTslOutlineMaterial(metadata, options, group.materialIndex);
@@ -228,6 +230,7 @@ function createMmdTslOutlineMaterial(
   const material = new THREE.MeshBasicNodeMaterial({
     color: new THREE.Color(edgeColor[0], edgeColor[1], edgeColor[2]),
     opacity: edgeColor[3],
+    visible: outlineWidth > 0 && edgeColor[3] > 0,
     transparent: true,
     side: THREE.BackSide,
     depthWrite: true,

@@ -164,7 +164,73 @@ describe("Three.js MMD materials", () => {
     expect(materials[0]?.map?.wrapS).toBe(THREE.RepeatWrapping);
     expect(materials[0]?.map?.wrapT).toBe(THREE.RepeatWrapping);
     expect(materials[0]?.userData.mmdSphereTexture?.name).toBe("resolved/body-sphere.png");
+    expect(materials[0]?.transparent).toBe(true);
+    expect(materials[0]?.alphaTest).toBeCloseTo(0.5 / 255);
     expect(materials[0]?.envMap).toBeUndefined();
+  });
+
+  it("samples SubTexture UV1 and applies its original alpha before the authored cutoff", async () => {
+    const geometry = createAlphaEvaluationGeometry();
+    geometry.setAttribute("uv1", new THREE.Float32BufferAttribute([
+      0.125, 0.75, 5, 6, 0.5, 0.25, 7, 8, 0.75, 0.5, 9, 10
+    ], 4));
+    const flags = { ...createMaterialInfo().flags, alphaTest: true };
+    const info = createMaterialInfo({
+      sphereTexturePath: "layer.png",
+      sphereMode: "subTexture",
+      flags
+    });
+    const [material] = createThreeMmdMaterials([info]);
+    await applyThreeMmdMaterialTextures([material], [info], {
+      geometry,
+      textureMap: { "layer.png": "resolved/layer.png" },
+      textureLoader: createTextureLoaderMock()
+    });
+    expect(material.transparent).toBe(true);
+    expect(material.depthWrite).toBe(true);
+    expect(material.alphaTest).toBe(0.01);
+    expect(material.userData.mmdMaterial.transparencyMode).toBe("alphaBlend");
+    const sphere = material.userData.mmdSphereTexture as THREE.Texture;
+    expect(sphere.flipY).toBe(false);
+    sphere.offset.set(0.25, 0.5);
+
+    const renderer = {} as THREE.WebGLRenderer;
+    const originalShader = THREE.ShaderLib.toon;
+    const shader = { ...originalShader, uniforms: {} } as THREE.WebGLProgramParametersWithUniforms;
+    material.onBeforeCompile(shader, renderer);
+    expect(shader.vertexShader).toContain("#ifndef USE_UV1\nattribute vec2 uv1;");
+    expect(shader.vertexShader).toContain("mmdSphereUvTransform * vec3( uv1, 1.0 )");
+    expect(shader.uniforms.mmdSphereUvTransform.value).toBe(sphere.matrix);
+    expect(new THREE.Vector2(0, 0).applyMatrix3(sphere.matrix).toArray()).toEqual([0.25, 0.5]);
+    expect(shader.fragmentShader).toContain("texture2D( mmdSphereMap, vMmdSubTextureUv )");
+    expect(shader.fragmentShader).toContain("diffuseColor.a *= ywMmdSubTextureTexel.a;");
+    expect(shader.fragmentShader.indexOf("diffuseColor.a *= ywMmdSubTextureTexel.a;")).toBeLessThan(
+      shader.fragmentShader.indexOf("#include <alphatest_fragment>")
+    );
+    expect(shader.fragmentShader).toContain("ywMmdSubTexture * mmdSphereFactor.rgb + mmdSphereAddFactor.rgb");
+
+    const uv1Key = material.customProgramCacheKey();
+    const missingUv1 = new THREE.BufferGeometry();
+    material.onBeforeRender(renderer, new THREE.Scene(), new THREE.Camera(), missingUv1, new THREE.Object3D(), new THREE.Group());
+    const fallback = { ...originalShader, uniforms: {} } as THREE.WebGLProgramParametersWithUniforms;
+    material.onBeforeCompile(fallback, renderer);
+    expect(material.customProgramCacheKey()).not.toBe(uv1Key);
+    expect(fallback.vertexShader).not.toContain("attribute vec2 uv1;");
+    expect(fallback.vertexShader).toContain("mmdSphereUvTransform * vec3( vec2( 0.0 ), 1.0 )");
+  });
+
+  it("leaves the base material opaque when the SubTexture fails to load", async () => {
+    const info = createMaterialInfo({ sphereMode: "subTexture", sphereTexturePath: "missing.png" });
+    const [material] = createThreeMmdMaterials([info]);
+    await applyThreeMmdMaterialTextures([material], [info], {
+      geometry: createAlphaEvaluationGeometry(),
+      textureMap: {},
+      textureLoader: createTextureLoaderMock()
+    });
+    expect(material.userData.mmdMaterial.sphereMode).toBe("subTexture");
+    expect(material.userData.mmdSphereMap).toBeUndefined();
+    expect(material.transparent).toBe(false);
+    expect(material.alphaTest).toBe(0);
   });
 
   it("marks internally loaded textures as loader-owned for owned disposal", async () => {

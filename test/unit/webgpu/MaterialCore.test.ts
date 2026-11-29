@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 
 import * as THREE from "three";
 import * as TSL from "three/tsl";
+import { StorageBufferAttribute, WebGPURenderer } from "three/webgpu";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -202,12 +203,45 @@ describe("TSL material core", () => {
     expect(material.colorNode).toBeDefined();
   });
 
-  it("scales opacity by the sphere texel alpha only for multiply and add spheres", () => {
+  it("scales opacity by the original texel alpha for each active sphere mode", () => {
     const sphereMap = new THREE.Texture();
     expect(createMmdTslToonMaterial({ sphereMap, sphereMode: "multiply" }).opacityNode).toBeTruthy();
     expect(createMmdTslToonMaterial({ sphereMap, sphereMode: "add" }).opacityNode).toBeTruthy();
-    expect(createMmdTslToonMaterial({ sphereMap, sphereMode: "subTexture" }).opacityNode).toBeFalsy();
+    const subTexture = createMmdTslToonMaterial({ sphereMap, sphereMode: "subTexture" });
+    expect(subTexture.opacityNode).toBeTruthy();
+    expect(subTexture.transparent).toBe(true);
+    expect(subTexture.alphaTest).toBeCloseTo(0.5 / 255);
+    expect(subTexture.userData.mmdTslMaterialUniforms.sphereTextureFactor.toArray()).toEqual([1, 1, 1, 1]);
+    expect(subTexture.userData.mmdTslDiffuse.sampler).toBeUndefined();
+    expect(subTexture.userData.mmdTslDiffuse.factor).toBeTruthy();
     expect(createMmdTslToonMaterial({ sphereMode: "multiply" }).opacityNode).toBeFalsy();
+    expect(createMmdTslToonMaterial({ sphereMode: "subTexture" }).transparent).toBe(false);
+  });
+
+  it("generates WGSL for SubTexture with a sparse morph attribute and with missing UV1", () => {
+    // Shader generation is CPU-only: no canvas context or device is initialized.
+    const renderer = new WebGPURenderer({ canvas: { width: 1, height: 1 } as HTMLCanvasElement });
+    renderer.hasFeature = () => false;
+    const geometry = new THREE.PlaneGeometry();
+    const material = createMmdTslToonMaterial({ sphereMap: new THREE.Texture(), sphereMode: "subTexture" });
+    const mesh = new THREE.Mesh(geometry, material);
+    function build() {
+      const builder = renderer.backend.createNodeBuilder(mesh as never, renderer);
+      builder.camera = new THREE.PerspectiveCamera();
+      builder.scene = new THREE.Scene();
+      return builder.build();
+    }
+
+    const fallback = build();
+    expect(fallback.vertexShader).not.toMatch(/\buv1\b/);
+    expect(fallback.fragmentShader).toContain("textureSample(");
+    expect(fallback.fragmentShader).toContain("discard;");
+    geometry.setAttribute("uv1", new StorageBufferAttribute(geometry.getAttribute("position").count, 4));
+    const morphed = build();
+    expect(morphed.vertexShader).toMatch(/\buv1\s*:\s*vec4<f32>/);
+    expect(morphed.vertexShader).toContain("uv1.xy");
+    expect(morphed.fragmentShader).toContain("textureSample(");
+    expect(morphed.fragmentShader).toContain("discard;");
   });
 
   it("uses the same top-down sphere image coordinates as WebGL", async () => {
@@ -223,10 +257,8 @@ describe("TSL material core", () => {
     const helperBody = source.slice(helperStart, helperEnd);
 
     const addStart = helperBody.indexOf('sphereMode === "add"');
-    const addEnd = helperBody.indexOf('sphereMode === "subTexture"');
     expect(addStart).toBeGreaterThanOrEqual(0);
-    expect(addEnd).toBeGreaterThan(addStart);
-    const addBranch = helperBody.slice(addStart, addEnd);
+    const addBranch = helperBody.slice(addStart);
 
     expect(addBranch).toContain(
       "compositeSphere.mul(sphereTextureFactor.rgb).mul(sphereTextureFactor.a),"

@@ -3,6 +3,7 @@ import * as THREE from "three";
 
 import { configureMmdTexture } from "../textures.js";
 import { clampColor } from "../utils.js";
+import { MMD_ALPHA_ZERO_DISCARD_THRESHOLD } from "./material-metadata.js";
 
 // MMD's default directional light is (154,154,154)/255 ~= 0.604 (NOT white) and is
 // baked into the material, independent of the host scene's lights. See
@@ -135,7 +136,7 @@ const MMD_OPAQUE_FRAGMENT = [
   "    vec3 ywMmdTex = ywMmdApplyAddFactor( ywMmdApplyMul( sampledMmdDiffuse.rgb, mmdTextureFactor ), mmdTextureAddFactor );",
   "    ywMmdBase *= ywMmdTex;",
   "  #endif",
-  "  #ifdef USE_MMD_SPHERE",
+  "  #if defined( USE_MMD_SPHERE ) && MMD_SPHERE_MODE != 3",
   // MMD's BShadowSphiaTexture interpolates view-normal XY without fragment
   // renormalization. Images use top-down UVs (flipY=false).
   "    vec2 ywMmdSphereUv = vec2( vMmdNormal.x * 0.5 + 0.5, 0.5 - vMmdNormal.y * 0.5 );",
@@ -153,9 +154,12 @@ const MMD_OPAQUE_FRAGMENT = [
   "    #elif MMD_SPHERE_MODE == 2",
   // The aggregated morph factor already contains the sphere weight (identity = 1).
   "      ywMmdBase += ywMmdApplyAddFactor( ywMmdApplyAdd( ywMmdSphere, mmdSphereFactor ), mmdSphereAddFactor );",
-  "    #elif MMD_SPHERE_MODE == 3",
-  "      ywMmdBase = mix( ywMmdBase, ywMmdSphere, mmdSphereFactor.a );",
   "    #endif",
+  "  #endif",
+  "  #if defined( USE_MMD_SPHERE ) && MMD_SPHERE_MODE == 3",
+  "    vec3 ywMmdSubTexture = ywMmdLinearToGamma( ywMmdSubTextureTexel.rgb );",
+  // PMX RGB-only reconstruction (MME Basic/full.fx); alpha came from the texel.
+  "    ywMmdBase *= mix( vec3( 1.0 ), ywMmdSubTexture * mmdSphereFactor.rgb + mmdSphereAddFactor.rgb, mmdSphereFactor.a + mmdSphereAddFactor.a );",
   "  #endif",
   "  #ifdef USE_GRADIENTMAP",
   // §10.2/§10.4: the switch between "ramp" and "dual-lerp, no ramp at all" is the
@@ -425,6 +429,22 @@ export function attachMmdSphereTexture(
   if (!texture.userData.mmdTextureInfo) {
     configureMmdTexture(texture);
   }
+  const subTexture = sphereMode === "subTexture";
+  let hasSubTextureUv = material.userData.mmdSubTextureHasUv1 === true;
+  if (subTexture) {
+    const previousOnBeforeRender = material.onBeforeRender.bind(material);
+    material.onBeforeRender = (...args) => {
+      previousOnBeforeRender(...args);
+      const hasUv = args[3].hasAttribute("uv1");
+      if (hasSubTextureUv !== hasUv) {
+        hasSubTextureUv = hasUv;
+        material.needsUpdate = true;
+      }
+      if (texture.matrixAutoUpdate) texture.updateMatrix();
+    };
+    material.transparent = true;
+    if (material.colorWrite && material.alphaTest <= 0) material.alphaTest = MMD_ALPHA_ZERO_DISCARD_THRESHOLD;
+  }
   const previousOnBeforeCompile = material.onBeforeCompile.bind(material);
   const previousProgramCacheKey = material.customProgramCacheKey.bind(material);
   material.userData.mmdSphereMap = {
@@ -468,9 +488,37 @@ export function attachMmdSphereTexture(
         "uniform vec4 mmdSphereAddFactor;"
       ].join("\n")
     );
+    if (subTexture) {
+      if (texture.matrixAutoUpdate) texture.updateMatrix();
+      shader.uniforms.mmdSphereUvTransform = { value: texture.matrix };
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <uv_pars_vertex>", [
+          "#include <uv_pars_vertex>",
+          // Three already declares uv1 for some built-in texture channels.
+          // Reading two components is sufficient for the loader's vec4 PMX attribute.
+          ...(hasSubTextureUv ? ["#ifndef USE_UV1", "attribute vec2 uv1;", "#endif"] : []),
+          "uniform mat3 mmdSphereUvTransform;",
+          "varying vec2 vMmdSubTextureUv;"
+        ].join("\n"))
+        .replace("#include <uv_vertex>", [
+          "#include <uv_vertex>",
+          `vMmdSubTextureUv = ( mmdSphereUvTransform * vec3( ${hasSubTextureUv ? "uv1" : "vec2( 0.0 )"}, 1.0 ) ).xy;`
+        ].join("\n"));
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <uv_pars_fragment>", "#include <uv_pars_fragment>\nvarying vec2 vMmdSubTextureUv;")
+        .replace("#include <alphatest_fragment>", [
+          "vec4 ywMmdSubTextureTexel = texture2D( mmdSphereMap, vMmdSubTextureUv );",
+          "diffuseColor.a *= ywMmdSubTextureTexel.a;",
+          // An intentionally color-suppressed PMX material at opacity zero can still write depth.
+          "#ifndef USE_ALPHATEST",
+          "if ( opacity > 0.0 && diffuseColor.a <= 0.0 ) discard;",
+          "#endif",
+          "#include <alphatest_fragment>"
+        ].join("\n"));
+    }
   };
   material.customProgramCacheKey = () =>
-    `${previousProgramCacheKey()}-yw-mmd-sphere-${sphereMode}`;
+    `${previousProgramCacheKey()}-yw-mmd-sphere-${sphereMode}${subTexture && hasSubTextureUv ? "-uv1" : ""}`;
   material.needsUpdate = true;
 }
 

@@ -1,12 +1,16 @@
 import * as THREE from "three";
+import type { WebGPURenderer } from "three/webgpu";
 import { describe, expect, it } from "vitest";
 
 import type {
   MaterialInfo,
   MaterialMorphOffset,
   MaterialRuntimeState,
+  MmdAnimation,
   MorphData
 } from "../../../src/parser/model/modelTypes.js";
+import { DefaultMmdRuntime } from "../../../src/runtime/core.js";
+import { createThreeMmdModel } from "../../../src/three/loaded-model.js";
 import { attachMmdMaterialFactors, attachMmdSphereTexture } from "../../../src/three/material/material-shader-hooks.js";
 import { MMD_ALPHA_ZERO_DISCARD_THRESHOLD } from "../../../src/three/material/material-metadata.js";
 import { createMmdMaterialMorphSync } from "../../../src/three/material/material-morph.js";
@@ -15,7 +19,7 @@ import { syncMmdMaterialStates } from "../../../src/three/material/material-sync
 import { createThreeMmdMaterials } from "../../../src/three/materials.js";
 import { createMmdMaterialRenderOrderMeshes, createMmdOutlineMeshes } from "../../../src/three/outline.js";
 import { createMmdTslMaterialFromSource } from "../../../src/webgpu/material-assembly.js";
-import { syncMmdTslMorphedMaterialState, syncOutlineMaterialState } from "../../../src/webgpu/pipeline.js";
+import { createMmdTslPipeline, syncMmdTslMorphedMaterialState, syncOutlineMaterialState } from "../../../src/webgpu/pipeline.js";
 
 type Uniforms = Record<string, { value: unknown }>;
 
@@ -157,6 +161,61 @@ describe("material morph sync", () => {
     expect(fixture.compileOutline(0).mmdOutlineWidth?.value).toBe(2);
     fixture.setWeights([0]);
     expect([outline.opacity, outlineWidth()]).toEqual([1, 1]);
+  });
+
+  it.each(["webgl", "tsl"])("activates and retires initially dormant authored edges in %s", async (backend) => {
+    const { model } = createDormantOutlineModel(backend === "webgl");
+    const scene = new THREE.Scene();
+    const pipeline = backend === "tsl" ? await createMmdTslPipeline({
+      isWebGPURenderer: true,
+      backend: { isWebGPUBackend: true, device: { limits: { maxUniformBufferBindingSize: 65536 } } },
+      init: async () => undefined
+    } as unknown as WebGPURenderer) : undefined;
+    pipeline?.attach(model, { sparseMorphs: false });
+
+    const edges = pipeline
+      ? [model.mesh.material].flat().filter(material => material.userData.mmdTslOutlineMaterial)
+      : model.outlineMeshes.map(outline => outline.material as THREE.Material);
+    const metadata = (material: THREE.Material) =>
+      material.userData.mmdTslOutlineMaterial ?? material.userData.mmdOutlineMaterial;
+    const slots = edges.map(edge => metadata(edge).sourceMaterialIndex);
+    // An existing WebGL proxy with zero alpha stays dormant. TSL needs no new
+    // group for the canceled offset, the multiply-only zeros, or edge-off.
+    expect(slots).toEqual(pipeline ? [0, 1, 4] : [0, 1, 4, 5]);
+    const [fadingAlpha, growingWidth, ordinary, cancelled] = edges;
+    const groups = model.mesh.geometry.groups.map(group => ({ ...group }));
+    const renderOrder = model.outlineMeshes.map(outline => outline.renderOrder);
+    expect([fadingAlpha.visible, growingWidth.visible]).toEqual([false, false]);
+    if (!pipeline) {
+      expect([fadingAlpha.depthWrite, growingWidth.depthWrite, cancelled.depthWrite]).toEqual([false, false, false]);
+    }
+
+    for (const [second, weight] of [0, 0.5, 1, 0].entries()) {
+      model.update(second, { physics: false });
+      pipeline?.prepareRender(scene);
+      expect([fadingAlpha.visible, fadingAlpha.opacity]).toEqual([weight > 0, weight]);
+      expect([growingWidth.visible, growingWidth.opacity]).toEqual([weight > 0, 0.75 * weight]);
+      expect([ordinary.visible, ordinary.opacity, ordinary.depthWrite]).toEqual([true, 1, true]);
+      if (pipeline) {
+        expect(metadata(fadingAlpha).uniforms.opacity.value).toBe(weight);
+        expect(metadata(growingWidth).uniforms.width.value).toBe(1.25 * weight);
+      } else {
+        expect(metadata(growingWidth).outlineWidth).toBe(1.25 * weight);
+        expect([fadingAlpha.depthWrite, growingWidth.depthWrite]).toEqual([weight > 0, weight > 0]);
+        expect([cancelled.visible, cancelled.depthWrite]).toEqual([false, false]);
+      }
+      expect(model.mesh.geometry.groups).toEqual(groups);
+      expect(model.outlineMeshes.map(outline => outline.renderOrder)).toEqual(renderOrder);
+    }
+    pipeline?.dispose();
+  });
+
+  it("keeps explicitly forced WebGL fallback widths when an authored edge can grow from zero", () => {
+    const { model, infos } = createDormantOutlineModel(false);
+    const outlines = createMmdOutlineMeshes({ mesh: model.mesh, materials: infos }, { forceFallback: true });
+    const fallback = outlines[1].material as THREE.Material;
+    expect(fallback.userData.mmdOutlineMaterial).toMatchObject({ sourceMaterialIndex: 1, fallback: true, outlineWidth: 0.5 });
+    expect([fallback.visible, fallback.opacity, fallback.depthWrite]).toEqual([true, 1, true]);
   });
 
   it("gates the shadow-only proxy reference shadow on the morphed edge alpha", () => {
@@ -341,6 +400,72 @@ function createFixture(
       return shader.uniforms;
     }
   };
+}
+
+function createDormantOutlineModel(outlines: boolean) {
+  const edgeFlags = { ...createFlags(), edge: true };
+  const off = [0, 0, 0, 0] as MaterialInfo["edgeColor"];
+  const infos = [
+    createMaterialInfo({ flags: { ...edgeFlags, groundShadow: true }, diffuse: [1, 1, 1, 0], edgeColor: off }),
+    createMaterialInfo({ flags: edgeFlags, edgeColor: off, edgeSize: 0 }),
+    createMaterialInfo({ flags: edgeFlags, edgeColor: off, edgeSize: 0 }),
+    createMaterialInfo({ flags: createFlags(), edgeColor: off, edgeSize: 0 }),
+    createMaterialInfo({ flags: edgeFlags }),
+    createMaterialInfo({ flags: edgeFlags, edgeColor: off })
+  ];
+  const morphs = [createMorph([
+    createOffset(0, "add", { diffuse: [0, 0, 0, 1], edgeColor: [0, 0, 0, 1] }),
+    createOffset(1, "add", { edgeSize: 1.25, edgeColor: [0, 0, 0, 0.75] }),
+    createOffset(2, "multiply", { edgeSize: 2, edgeColor: [1, 1, 1, 2] }),
+    createOffset(3, "add", { edgeSize: 1, edgeColor: [0, 0, 0, 1] }),
+    createOffset(5, "add", { edgeColor: [0, 0, 0, 0.5] }),
+    createOffset(5, "add", { edgeColor: [0, 0, 0, -0.5] })
+  ])];
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0, 0, 1, 0], 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1], 3));
+  geometry.setAttribute("skinIndex", new THREE.Uint16BufferAttribute(new Array(12).fill(0), 4));
+  geometry.setAttribute("skinWeight", new THREE.Float32BufferAttribute([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], 4));
+  geometry.setIndex(infos.flatMap(() => [0, 1, 2]));
+  infos.forEach((_, slot) => geometry.addGroup(slot * 3, 3, slot));
+  const mesh = new THREE.SkinnedMesh(geometry, createThreeMmdMaterials(infos));
+  const bone = new THREE.Bone();
+  mesh.add(bone);
+  mesh.bind(new THREE.Skeleton([bone]));
+  mesh.morphTargetInfluences = [0];
+  mesh.morphTargetDictionary = { m: 0 };
+
+  const model = createThreeMmdModel({
+    mesh, materials: infos, morphs, outlines, renderOrderProxies: false,
+    runtime: new DefaultMmdRuntime({ captureStageSnapshots: false }),
+    source: { kind: "bytes", byteLength: 0 },
+    sourceDiagnostic: { kind: "bytes", byteLength: 0 },
+    coreDiagnostic: { kind: "provided" },
+    textureDiagnostics: [], materialDiagnostics: [], performanceDiagnostics: [],
+    bones: [], rigidBodies: [], joints: [],
+    metadata: {
+      format: "pmx", version: 2, encoding: "utf-8", name: "outline fixture", englishName: "",
+      comment: "", englishComment: "",
+      counts: {
+        vertices: 3, faces: infos.length, materials: infos.length, bones: 1,
+        morphs: 1, displayFrames: 0, rigidBodies: 0, joints: 0, softBodies: 0
+      },
+      indexSizes: { vertex: 1, texture: 1, material: 1, bone: 1, morph: 1, rigidBody: 1 },
+      additionalUvCount: 0, diagnostics: []
+    }
+  });
+  const animation: MmdAnimation = {
+    kind: "vmd", bytes: new Uint8Array(),
+    metadata: {
+      modelName: "", maxFrame: 90,
+      counts: { bones: 0, morphs: 4, cameras: 0, lights: 0, selfShadows: 0, properties: 0 }
+    },
+    boneTracks: {},
+    morphTracks: { m: { packed: "morph", frames: Uint32Array.of(0, 30, 60, 90), weights: Float32Array.of(0, 0.5, 1, 0) } },
+    cameraFrames: [], lightFrames: [], selfShadowFrames: [], propertyFrames: []
+  };
+  model.setAnimation(animation);
+  return { model, infos };
 }
 
 function createMorph(materialOffsets: MaterialMorphOffset[]): MorphData {
