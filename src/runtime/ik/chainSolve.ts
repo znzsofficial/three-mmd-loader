@@ -35,6 +35,7 @@ import {
 export interface IkChainState {
   previousAngle: [number, number, number];
   planeModeAngle: number;
+  usesAuthoredHinge: boolean;
 }
 
 const defaultIkTolerance = 1e-4;
@@ -77,6 +78,7 @@ function resetChainStateScratch(chainState: IkChainState[], length: number): voi
     state.previousAngle[1] = 0;
     state.previousAngle[2] = 0;
     state.planeModeAngle = 0;
+    state.usesAuthoredHinge = false;
   }
 }
 

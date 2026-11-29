@@ -297,7 +297,8 @@ function ensureChainStateScratchLength(scratch: IkChainState[], length: number):
   for (let index = scratch.length; index < length; index += 1) {
     scratch.push({
       previousAngle: [0, 0, 0],
-      planeModeAngle: 0
+      planeModeAngle: 0,
+      usesAuthoredHinge: false
     });
   }
   scratch.length = length;

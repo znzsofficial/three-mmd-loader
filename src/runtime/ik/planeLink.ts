@@ -3,6 +3,7 @@ import {
   applyEffectiveRotation,
   axisAngleQuaternionInto,
   clamp,
+  dotVectors,
   invertQuaternionInto,
   multiplyQuaternionsInto,
   normalizeVectorInto,
@@ -98,10 +99,6 @@ export function solvePlaneLink({
   }
   const first = (axisIndex + 1) % 3;
   const second = (axisIndex + 2) % 3;
-  const sine = chainTargetVector[first] * chainIkVector[second] -
-    chainTargetVector[second] * chainIkVector[first];
-  const cosine = chainTargetVector[first] * chainIkVector[first] +
-    chainTargetVector[second] * chainIkVector[second];
   const baseRotation = baseRotations[link.boneIndex];
   const lower = limits.lower[axisIndex];
   const upper = limits.upper[axisIndex];
@@ -116,28 +113,48 @@ export function solvePlaneLink({
           quaternionScratch[0]
         )
       : baseRotation;
-    // Seed from the authored pose in the same turn as its limits. A delta
-    // measured from this pose must never be applied as an absolute angle.
+    // Keep the MMD initial bend for neutral poses and authored rotations
+    // outside the hinge plane. Start a legal, already bent hinge at its pose.
     const twist = 2 * Math.atan2(localBase[axisIndex], localBase[3]);
     const start = twist + turn * Math.round((midpoint - twist) / turn);
-    if (start >= lower - 1e-7 && start <= upper + 1e-7) {
+    if (Math.abs(start) > 1e-7 && start >= lower - 1e-7 && start <= upper + 1e-7 &&
+        localBase[first] ** 2 + localBase[second] ** 2 < 1e-10) {
       state.planeModeAngle = clamp(start, lower, upper);
+      state.usesAuthoredHinge = true;
     }
   }
-  if (Math.hypot(sine, cosine) < 1e-10) return;
-  const step = clamp(Math.atan2(sine, cosine), -limitAngle, limitAngle);
-  let newAngle = state.planeModeAngle + step;
-  if (upper - lower < turn) {
-    // Preserve the initial knee bend choice from a neutral pose. Once a
-    // hinge is bent, never reflect it across the entire permitted interval.
-    if (iteration === 0 && state.planeModeAngle === 0 &&
-        (newAngle < lower || newAngle > upper) &&
-        Math.abs(midpoint + newAngle) < Math.abs(midpoint - newAngle)) {
-      newAngle *= -1;
+  let newAngle = state.planeModeAngle;
+  if (state.usesAuthoredHinge) {
+    const sine = chainTargetVector[first] * chainIkVector[second] -
+      chainTargetVector[second] * chainIkVector[first];
+    const cosine = chainTargetVector[first] * chainIkVector[first] +
+      chainTargetVector[second] * chainIkVector[second];
+    if (Math.hypot(sine, cosine) < 1e-10) return;
+    newAngle += clamp(Math.atan2(sine, cosine), -limitAngle, limitAngle);
+    // A full-turn interval has no physical stop at its equivalent endpoints.
+    if (upper - lower < turn) newAngle = clamp(newAngle, lower, upper);
+  } else {
+    const dot = clamp(dotVectors(chainTargetVector, chainIkVector), -1, 1);
+    const angle = Math.min(Math.acos(dot), limitAngle);
+    const targetVec1 = rotateVectorByQuaternionInto(
+      chainTargetVector,
+      axisAngleQuaternionInto(rotateAxis, angle, quaternionScratch[0]),
+      vectorScratch[3]
+    );
+    const targetVec2 = rotateVectorByQuaternionInto(
+      chainTargetVector,
+      axisAngleQuaternionInto(rotateAxis, -angle, quaternionScratch[0]),
+      vectorScratch[4]
+    );
+    newAngle += dotVectors(targetVec1, chainIkVector) > dotVectors(targetVec2, chainIkVector) ? angle : -angle;
+    if (iteration === 0 && (newAngle < lower || newAngle > upper)) {
+      if ((-newAngle > lower && -newAngle < upper) ||
+          Math.abs(midpoint - newAngle) > Math.abs(midpoint + newAngle)) {
+        newAngle *= -1;
+      }
     }
     newAngle = clamp(newAngle, lower, upper);
   }
-  // A full-turn interval has no physical stop at its equivalent endpoints.
   state.planeModeAngle = newAngle;
   const localChainRotation = axisAngleQuaternionInto(rotateAxis, newAngle, quaternionScratch[2]);
   const chainRotation =
