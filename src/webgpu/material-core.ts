@@ -128,12 +128,18 @@ export function createMmdTslToonMaterial(options: MmdTslMaterialCoreOptions = {}
   const material = new MmdTslToonNodeMaterial({ color: 0xffffff });
   const uniforms = createMmdTslMaterialUniforms(options);
   material.userData.mmdTslMaterialUniforms = uniforms;
-  const nodes = createMmdTslColorNodes({ ...options, uniforms });
+  const diffuseSampler = options.diffuseMap ? TSL.uniformTexture(options.diffuseMap) : undefined;
+  const diffuseTexel = diffuseSampler?.sample(TSL.uv());
+  const nodes = createMmdTslColorNodes({ ...options, uniforms }, diffuseTexel);
   material.colorNode = nodes.color;
+  if (diffuseSampler) {
+    // Keep one editable binding for all samples of this slot, including opacity.
+    material.userData.mmdTslDiffuse = { sampler: diffuseSampler, factor: nodes.texturedDiffuse };
+  }
   type ScalarNode = { mul(node: THREE.Node): ScalarNode };
   let opacity: ScalarNode | undefined;
-  if (options.diffuseMap) {
-    opacity = (TSL.materialOpacity as unknown as ScalarNode).mul(TSL.texture(options.diffuseMap).sample(TSL.uv()).a);
+  if (diffuseTexel) {
+    opacity = (TSL.materialOpacity as unknown as ScalarNode).mul(diffuseTexel.a);
   }
   if (nodes.sphereAlpha) {
     opacity = (opacity ?? (TSL.materialOpacity as unknown as ScalarNode)).mul(nodes.sphereAlpha);
@@ -186,9 +192,10 @@ export function createMmdTslBaseColorNode(options: MmdTslMaterialCoreOptions & {
   return createMmdTslColorNodes(options).color;
 }
 
-function createMmdTslColorNodes(options: MmdTslMaterialCoreOptions & {
-  readonly uniforms?: MmdTslMaterialUniforms;
-}) {
+function createMmdTslColorNodes(
+  options: MmdTslMaterialCoreOptions & { readonly uniforms?: MmdTslMaterialUniforms },
+  diffuseTexel = options.diffuseMap ? TSL.texture(options.diffuseMap).sample(TSL.uv()) : undefined
+) {
   const uniforms = options.uniforms ?? createMmdTslMaterialUniforms(options);
   const diffuse = TSL.uniform(uniforms.diffuse);
   const ambient = TSL.uniform(uniforms.ambient);
@@ -237,9 +244,7 @@ function createMmdTslColorNodes(options: MmdTslMaterialCoreOptions & {
   const sphereUv = mmdNormal.xy.mul(TSL.vec2(0.5, -0.5)).add(TSL.vec2(0.5, 0.5));
   const sphereTexel = options.sphereMap ? TSL.texture(options.sphereMap).sample(sphereUv) : undefined;
   const sampledSphere = sphereTexel ? sphereTexel.rgb : TSL.vec3(1, 1, 1);
-  const diffuseTexture = options.diffuseMap
-    ? TSL.texture(options.diffuseMap).sample(TSL.uv()).rgb
-    : TSL.vec3(1, 1, 1);
+  const diffuseTexture = diffuseTexel?.rgb ?? TSL.vec3(1, 1, 1);
   // GLSL MMD path re-encodes only SRGBColorSpace samples (diffuse/sphere) before the
   // gamma-space composite. Toon ramps are NoColorSpace: sampled RGB is already the
   // authored ramp and must not be OETF-encoded again when gammaSpaceComposite is on
@@ -289,7 +294,7 @@ function createMmdTslColorNodes(options: MmdTslMaterialCoreOptions & {
     ? gammaComposite as ReturnType<typeof TSL.vec3>
     : TSL.sRGBTransferEOTF(gammaComposite) as ReturnType<typeof TSL.vec3>;
   if (!options.dedicatedShadowVisibilityNode) {
-    return { color: legacyColor, sphereAlpha };
+    return { color: legacyColor, sphereAlpha, texturedDiffuse };
   }
 
   // Native WebGPU's dedicated pass reproduces the real MMD 9.32 shader contract
@@ -359,7 +364,8 @@ function createMmdTslColorNodes(options: MmdTslMaterialCoreOptions & {
     : TSL.sRGBTransferEOTF(dedicatedGammaComposite) as ReturnType<typeof TSL.vec3>;
   return {
     color: TSL.mix(legacyColor, dedicatedColor, uniforms.dedicatedShadowEnabled) as ReturnType<typeof TSL.vec3>,
-    sphereAlpha
+    sphereAlpha,
+    texturedDiffuse
   };
 }
 
