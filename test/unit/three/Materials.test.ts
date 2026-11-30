@@ -132,6 +132,7 @@ describe("Three.js MMD materials", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("loads diffuse, toon, and sphere textures for MMD material shading", async () => {
@@ -675,6 +676,39 @@ describe("Three.js MMD materials", () => {
     // alphaTest keeps zero-alpha texels from writing depth so the edge hull shows
     // through them, while every alpha >= 1/255 texel still blends.
     expect(materials[0]?.alphaTest).toBeCloseTo(0.5 / 255);
+  });
+
+  it.each(["worker", "fallback"])("classifies the same local PNG using the %s alpha samples", async (source) => {
+    const rgba = new Uint8Array(4 * 4 * 4).fill(100);
+    const pixels = vi.fn(() => rgba);
+    class DecodedImage {
+      readonly complete = true;
+      readonly width = 4;
+      readonly height = 4;
+      get data() { return pixels(); }
+    }
+    vi.stubGlobal("HTMLImageElement", DecodedImage);
+    vi.spyOn(THREE.TextureLoader.prototype, "load").mockImplementation((_url, onLoad) => {
+      const texture = new THREE.Texture(new DecodedImage() as unknown as HTMLImageElement);
+      onLoad?.(texture);
+      return texture;
+    });
+    const file = new File(["fixture"], "atlas.png");
+    const read = vi.fn(async () => {
+      if (source === "fallback") throw new Error("Worker unavailable");
+      return Textures.sampleMmdTextureAlphaTile(rgba, 4, 4);
+    });
+    const authored = [createMaterialInfo({ texturePath: "atlas.png" })];
+    const materials = createThreeMmdMaterials(authored);
+    await applyThreeMmdMaterialTextures(materials, authored, {
+      textureMap: { "atlas.png": file },
+      geometry: createAlphaEvaluationGeometry(),
+      geometryAwareAlpha: true,
+      localPngAlphaTiles: { get: () => undefined, set: () => {}, read }
+    });
+    expect(read).toHaveBeenCalledExactlyOnceWith(file, 4, 4);
+    expect(pixels).toHaveBeenCalledTimes(source === "worker" ? 0 : 1);
+    expect(materials[0].userData.mmdMaterial.textureTransparencyMode).toBe("alphaBlend");
   });
 
   it("keeps color-suppressed shadow-only materials free of the zero-alpha discard", async () => {

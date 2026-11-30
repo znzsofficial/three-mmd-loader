@@ -143,6 +143,7 @@ import {
   type MmdWorldMatrixColumnMajorTuple as MmdWorldMatrixColumnMajorTuple_,
   mmdWorldMatrixToThree as mmdWorldMatrixToThree_,
   resolveMappedTexture as resolveMappedTexture_,
+  sampleMmdTextureAlphaTile as sampleMmdTextureAlphaTile_,
   syncMmdMaterialStates as syncMmdMaterialStates_,
   syncMmdModelShadowFlags as syncMmdModelShadowFlags_,
   type ThreeMmdAdditionalUvMorphOffset as ThreeMmdAdditionalUvMorphOffset_,
@@ -614,6 +615,9 @@ export const mmdWorldMatrixToThree = mmdWorldMatrixToThree_;
 
 /** @deprecated Import from "@yohawing/three-mmd-loader/three". Removed from the root entry in 1.0.0. */
 export const resolveMappedTexture = resolveMappedTexture_;
+
+/** @deprecated Import from "@yohawing/three-mmd-loader/three". Removed from the root entry in 1.0.0. */
+export const sampleMmdTextureAlphaTile = sampleMmdTextureAlphaTile_;
 
 /** @deprecated Import from "@yohawing/three-mmd-loader/three". Removed from the root entry in 1.0.0. */
 export const syncMmdMaterialStates = syncMmdMaterialStates_;

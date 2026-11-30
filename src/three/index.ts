@@ -66,6 +66,7 @@ export type {
   ThreeMmdVertexMorphOffset
 } from "./geometry-morph.js";
 export type { ThreeMmdMorphSplitGeometry } from "./geometry-split.js";
+export { sampleMmdTextureAlphaTile } from "./texture-alpha.js";
 export type {
   ModelSource,
   ModelSourceDiagnostic,

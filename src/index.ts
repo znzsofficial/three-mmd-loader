@@ -144,6 +144,7 @@ export {
   type MmdWorldMatrixColumnMajorTuple,
   mmdWorldMatrixToThree,
   resolveMappedTexture,
+  sampleMmdTextureAlphaTile,
   syncMmdMaterialStates,
   syncMmdModelShadowFlags,
   type ThreeMmdAdditionalUvMorphOffset,

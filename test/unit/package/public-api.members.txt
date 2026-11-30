@@ -1852,6 +1852,8 @@ function resolveMappedTexture
   (texturePath: string, textureMap?: TextureMap | undefined): string | URL | Blob | undefined
 const resolveMmdToonTextureReference  @deprecated
   : (material: Pick<MaterialInfo, "toonTextureInfo" | "toonTexturePath" | "sharedToonIndex">) => MmdToonTextureReference
+function sampleMmdTextureAlphaTile
+  (rgba: ArrayLike<number>, width: number, height: number): Uint8Array<ArrayBufferLike> | null
 function syncMmdMaterialStates
   (materials: Material<MaterialEventMap> | Material<MaterialEventMap>[], states: readonly MaterialRuntimeState[]): void
 function syncMmdModelShadowFlags

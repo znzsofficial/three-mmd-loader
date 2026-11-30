@@ -15,6 +15,7 @@ import {
   loadMmdDefaultMaterialTextureSet
 } from "./material/material-texture-set.js";
 import type { MmdDefaultMaterialTransparencyDiagnostic } from "./material/material-texture-set.js";
+import { prepareLocalPngAlphaTile } from "./texture-alpha.js";
 import { createFallbackMmdMaterial, createTextureResolver } from "./textures.js";
 import type { LocalPngAlphaTiles, TextureMap, TextureResolver } from "./textures.js";
 
@@ -102,6 +103,7 @@ export async function applyThreeMmdMaterialTextures(
   );
   const textureLoader = options.textureLoader;
   const alphaTiles = options.geometryAwareAlpha && !textureLoader ? new Map<HTMLImageElement, Uint8Array | null>() : undefined;
+  const localPngAlphaTiles = options.localPngAlphaTiles;
 
   await Promise.all(
     mmdMaterials.map(async (mmdMaterial, materialIndex) => {
@@ -128,6 +130,11 @@ export async function applyThreeMmdMaterialTextures(
       }
       const hasSubTexture = mmdMaterial.sphereMode === "subTexture" && sphereTexture !== undefined;
       if (options.geometry || hasSubTexture) {
+        if (alphaTiles && localPngAlphaTiles?.read && texture && !texture.userData.mmdTextureAlphaMode &&
+            mmdMaterialTransparencyMode(mmdMaterial, true) === "opaque" && options.geometry?.hasAttribute("uv") &&
+            options.geometry.groups.some(group => group.materialIndex === materialIndex)) {
+          await prepareLocalPngAlphaTile(texture, alphaTiles, localPngAlphaTiles);
+        }
         const evaluated = options.geometry
           ? evaluateMmdDefaultMaterialTransparency(
             mmdMaterial,
@@ -135,7 +142,7 @@ export async function applyThreeMmdMaterialTextures(
             options.geometry,
             materialIndex,
             texture,
-            { geometryAwareAlpha: options.geometryAwareAlpha, alphaTiles, localPngAlphaTiles: options.localPngAlphaTiles }
+            { geometryAwareAlpha: options.geometryAwareAlpha, alphaTiles, localPngAlphaTiles }
           )
           : undefined;
         // UV1 animation can visit any alpha texel, regardless of the diffuse UV0 scan.

@@ -5,6 +5,8 @@ export type MmdMaterialTransparencyMode = "opaque" | "alphaTest" | "alphaBlend";
 export interface LocalPngAlphaTiles {
   get(file: File, width: number, height: number): Uint8Array | null | undefined;
   set(file: File, width: number, height: number, tile: Uint8Array | null): void;
+  /** Optional asynchronous sample for a cache miss. Undefined requests the original scan. */
+  read?(file: File, width: number, height: number): Promise<Uint8Array | null | undefined>;
 }
 
 export type MaterialAlphaTiles = Map<HTMLImageElement, Uint8Array | null>;
@@ -211,6 +213,25 @@ export function evaluateMmdTextureAlphaGeometry(
 
 type GeometryAlphaSource = Uint8Array | { data: ArrayLike<number>; width: number; height: number };
 
+/** Prime only the loader's own decoded local PNGs, leaving material UV evaluation synchronous. */
+export async function prepareLocalPngAlphaTile(
+  texture: THREE.Texture,
+  tiles: MaterialAlphaTiles,
+  localPngTiles: LocalPngAlphaTiles
+): Promise<void> {
+  const image = texture.image;
+  const file = pngSourceFiles.get(texture);
+  if (!file || !localPngTiles.read || typeof HTMLImageElement === "undefined" ||
+      !(image instanceof HTMLImageElement) || !image.complete || tiles.has(image)) return;
+  try {
+    const cached = localPngTiles.get(file, image.width, image.height);
+    const tile = cached !== undefined ? cached : await localPngTiles.read(file, image.width, image.height);
+    if (tile === null || tile?.length === alphaTileResolution ** 2) rememberImageTile(tiles, image, tile);
+  } catch {
+    // A rejected read can still use the already loaded image in the normal scan.
+  }
+}
+
 function geometryAlphaSource(
   texture: THREE.Texture,
   tiles: MaterialAlphaTiles | undefined,
@@ -229,21 +250,24 @@ function geometryAlphaSource(
   if (tile === undefined) {
     const pixels = readableRgbaTextureData(image);
     if (!pixels) return undefined;
-    tile = hasAnyReadableAlpha(pixels.data, pixels.width, pixels.height)
-      ? gatherAlphaTile(pixels.data, pixels.width, pixels.height)
-      : null;
+    tile = sampleMmdTextureAlphaTile(pixels.data, pixels.width, pixels.height);
     if (file) localPngTiles.set(file, pixels.width, pixels.height, tile);
   }
-  if (tiles.size >= 8) {
+  rememberImageTile(tiles, image, tile);
+  return tile;
+}
+
+function rememberImageTile(tiles: MaterialAlphaTiles, image: HTMLImageElement, tile: Uint8Array | null): void {
+  if (!tiles.has(image) && tiles.size >= 8) {
     const first = tiles.keys().next();
     if (!first.done) tiles.delete(first.value);
   }
   tiles.set(image, tile);
-  return tile;
 }
 
-/** Store the original texels nearest the centres of the UV rasterizer's grid. */
-function gatherAlphaTile(rgba: ArrayLike<number>, width: number, height: number): Uint8Array {
+/** Sample the exact original alpha texels for the UV rasterizer, or null for a fully opaque source. */
+export function sampleMmdTextureAlphaTile(rgba: ArrayLike<number>, width: number, height: number): Uint8Array | null {
+  if (!hasAnyReadableAlpha(rgba, width, height)) return null;
   const resolution = alphaTileResolution;
   const tile = new Uint8Array(resolution * resolution);
   const xOffsets = new Uint32Array(resolution);
